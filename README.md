@@ -219,6 +219,57 @@ node mcp-server.mjs info
   注意别和 npm 上的 `agent-memory`（他人占用的空壳包）、`agent-memory-mcp`（他人的同名项目）混淆。
   发版流程与已知坑见 [RELEASE.md](RELEASE.md)（staged 窗口会临时 404、2FA-bypass token 2027-01 停用）。
 
+## 七、引擎来源与上游同步（重要）
+
+本项目的 `memory/` 与 `shared/` **不是自己的代码**，是上游的副本：
+
+```
+agent-memory（引擎真源）  ──人工对齐──▶  nebula-memory-mcp  ──sync-engine.mjs──▶  本项目
+```
+
+| 项 | 说明 |
+|---|---|
+| 引擎真源 | [agent-memory](https://github.com/yb-zhai/agent-memory) 的 `memory/`（9 个模块） |
+| 直接来源 | `nebula-memory-mcp` 的 `memory/`（6 个模块，是本项目的直接上游） |
+| 本项目 | 只做 WorkBuddy 适配（记忆库位置、工具描述、`import_workbuddy` / `workbuddy_info`） |
+
+**不要在 `memory/` 里改代码** —— 下次同步会被覆盖。引擎问题应回到上游修。
+
+### 上游更新后要做什么
+
+```powershell
+# 1. 从 nebula-memory-mcp 同步引擎与共享常量
+node scripts/sync-engine.mjs
+
+# 2. 确认与引擎源完全一致（应输出「与引擎源完全一致」）
+node scripts/sync-engine.mjs --check
+
+# 3. 版本号四处同步（见 RELEASE.md），发版前必跑
+npm run check:versions:strict
+
+# 4. 冒烟
+node verify.mjs
+node handshake.mjs --query "测试"
+```
+
+然后按 `RELEASE.md` 发版，并注意 **`1.0.4` 已误发占号，下一次从 `1.0.5` 起**。
+
+### 版本线对照（每次同步后更新本表）
+
+| 上游 `agent-memory` | `nebula-memory-mcp` | 本项目 | 关系 |
+|---|---|---|---|
+| 2.1.0（薄索引，冷启动 2.4s→0.8s） | 1.2.1 ⚠️ 未跟进 | **1.0.3** ⚠️ 未跟进 | 与本项目引擎同源（同一份副本） |
+
+> ⚠️ 表示「上游已变更、下游尚未同步」。漂移检测在上游仓库：
+> `npm run check:downstream`（agent-memory 里执行），规则见其 `docs/下游同步规则.md`。
+
+### 为什么写这一段
+
+2026-11-29 上游加了薄索引，三份下游副本都没跟进，也没有任何机制能发现 ——
+同一类问题还在本项目发生过一次：发 1.0.3 时漏改 `mcp-server.mjs` 的 `VERSION`，
+导致包是 1.0.3、握手自报却是 1.0.2。
+**改动分散在多个地方时，只能靠机器校验，不能靠记性。**
+
 ## 许可
 
 - 代码：MIT，见 [LICENSE](LICENSE)，`Copyright (c) 2026 yb-zhai`

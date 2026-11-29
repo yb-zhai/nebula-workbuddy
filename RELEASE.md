@@ -104,12 +104,14 @@ npm 的策略时间线：
 
 ## 五、发布前自检清单
 
+- [ ] **`node scripts/sync-engine.mjs --check` 通过** —— 与引擎源 `nebula-memory-mcp` 完全一致
 - [ ] **`npm run check:versions:strict` 通过** —— 见下方「版本号四处同步」
 - [ ] `node verify.mjs` 全过
 - [ ] `npm pack --dry-run` 里没有 `docs/`、`connector-submission/`、`*.bak-*`
 - [ ] README 里的图片/附件链接可访问（npm 页面不打包 `docs/`，必须用绝对 URL）
 - [ ] `package.json` 的 `version`、`repository`、`author` 正确
 - [ ] 提交信息用 Conventional Commits（`chore(release): x.y.z`）
+- [ ] README「引擎来源与上游同步」的版本线对照表已更新（记录基于哪个上游版本）
 
 ### 版本号四处同步（2026-11-29 补，因为 1.0.3 漏了）
 
