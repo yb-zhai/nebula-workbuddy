@@ -104,8 +104,39 @@ npm 的策略时间线：
 
 ## 五、发布前自检清单
 
+- [ ] **`npm run check:versions:strict` 通过** —— 见下方「版本号四处同步」
 - [ ] `node verify.mjs` 全过
 - [ ] `npm pack --dry-run` 里没有 `docs/`、`connector-submission/`、`*.bak-*`
 - [ ] README 里的图片/附件链接可访问（npm 页面不打包 `docs/`，必须用绝对 URL）
 - [ ] `package.json` 的 `version`、`repository`、`author` 正确
 - [ ] 提交信息用 Conventional Commits（`chore(release): x.y.z`）
+
+### 版本号四处同步（2026-11-29 补，因为 1.0.3 漏了）
+
+发 `1.0.3` 时只改了 `package.json`，另外三处没跟上，结果**包是 1.0.3、MCP 握手却自报 1.0.2**。
+这类不一致不会报错，只会在排障时给出假版本号。
+
+必须同时改这四处：
+
+| # | 位置 | 作用 |
+|---|---|---|
+| 1 | `package.json` 的 `version` | npm 上的版本 |
+| 2 | `mcp-server.mjs` 的 `const VERSION` | **MCP `initialize` 握手自报的版本** |
+| 3 | `connector-submission/connector-meta.json` 的 `version` | 连接器市场展示的版本 |
+| 4 | 文档里的「已发布 @x.y.z」：`README.md` / `connector-submission/README.md` / `REVIEWER-NOTE.md` | 避免文档与线上脱节 |
+
+前 3 处由脚本强校验（`npm run check:versions`，`--strict` 连文档一起查）：
+
+```powershell
+npm run check:versions:strict
+# 权威版本来源：
+#   package.json                 1.0.5
+#   mcp-server.mjs VERSION       1.0.5
+#   connector-meta.json version  1.0.5
+# ✅ 版本一致：1.0.5
+```
+
+> 脚本只认 `nebula-workbuddy-mcp@x.y.z` 这种「声明当前发布版」的写法，
+> **不会**误报 `NAMING.md` / `RELEASE.md` 里的历史发版记录。
+
+**下一步发版从 `1.0.5` 起**（`1.0.4` 是误发占号版本，见下节）。
