@@ -581,6 +581,14 @@ function isPidAlive(pid) {
 }
 
 /** 追加一行（append 只写一行，崩溃最多丢最后一行，读入时会当坏行跳过） */
+function fileBytes(file) {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
+
 function appendLine(file, obj) {
   // 返回这一行在文件里的字节区间，供薄索引记录原文位置（懒加载用）。
   // 先取文件长度当偏移：单进程追加写，长度即下一次写入的起点。
@@ -598,8 +606,8 @@ function appendLine(file, obj) {
   } finally {
     fs.closeSync(fd);
   }
-  // len 去掉行尾换行，只覆盖 JSON 本体
-  return { off, len: len - 1 };
+  // len 去掉行尾换行，只覆盖 JSON 本体；end 是下一行的起点字节位置
+  return { off, len: len - 1, end: off + len };
 }
 
 /** 人类可读的时间差（renderContext 用） */
@@ -681,6 +689,11 @@ class NebulaMemory {
 
     this._nodeLines = 0;
     this._edgeLines = 0;
+    // 本实例「已经读到/写到」的 jsonl 字节边界。
+    // 写薄索引时用它而不是 fs.statSync：否则持有旧视图的进程会写出
+    // 「内容少、大小新」的假自洽索引，把别人新写的记录静默吞掉（2026-11-30 踩到）。
+    this._nodeBytes = 0;
+    this._edgeBytes = 0;
     this._badLines = 0;
     this._indexDirty = true;
     this._indexMeta = null;
@@ -1819,6 +1832,7 @@ class NebulaMemory {
       offsets.set(id, { off, len });
     });
     this._nodeLines = res.lines;
+    this._nodeBytes = fileBytes(this.fileNodes);
     this._badLines += res.bad + invalid;
     for (const [id, raw] of this._raw) {
       if (raw.deleted) continue; // 软删记录留在 _raw 里，不进索引
@@ -1871,6 +1885,7 @@ class NebulaMemory {
       this.edgeMap.set(key, { a: lo, b: hi, w, kind, lastFired, fireCount });
     });
     this._edgeLines = res.lines;
+    this._edgeBytes = fileBytes(this.fileEdges);
     this._badLines += res.bad + invalid;
     // 端点不存在的边（对端被 forget / 或压缩前残留）不参与内存图
     for (const [key, e] of this.edgeMap) {
@@ -2022,6 +2037,8 @@ class NebulaMemory {
     this._tombstones = num(payload.tombstones, 0);
     this._nodeLines = num(payload.nodeLines, 0);
     this._edgeLines = num(payload.edgeLines, 0);
+    this._nodeBytes = num(payload.nodeBytes, 0);
+    this._edgeBytes = num(payload.edgeBytes, 0);
     this._badLines = 0;
 
     this.postings.clear();
@@ -2311,8 +2328,10 @@ class NebulaMemory {
       thinVersion: THIN_VERSION,
       builtAt: new Date().toISOString(),
       dir: this.dir,
-      nodeBytes: sizeOf(this.fileNodes),
-      edgeBytes: sizeOf(this.fileEdges),
+      // 用本实例已知边界，而不是 fs.statSync：文件可能被别的进程追加过，
+      // 现取大小会让薄索引「内容旧、大小新」，校验永远通过、数据永远丢（2026-11-30）。
+      nodeBytes: this._nodeBytes || sizeOf(this.fileNodes),
+      edgeBytes: this._edgeBytes || sizeOf(this.fileEdges),
       nodeLines: this._nodeLines,
       edgeLines: this._edgeLines,
       tombstones: this._countTombstones(),
@@ -2412,6 +2431,7 @@ class NebulaMemory {
   _appendNode(n) {
     const rec = this._publicNode(n);
     const pos = appendLine(this.fileNodes, rec);
+    if (pos) this._nodeBytes = pos.end;
     // 记下这一行的位置：薄索引写盘时要用它做原文懒加载
     if (pos) {
       Object.defineProperty(n, '_off', { value: pos.off, writable: true, enumerable: false, configurable: true });
@@ -2447,7 +2467,8 @@ class NebulaMemory {
 
   /** 追加一行边记录（同一对端点后写覆盖先写） */
   _saveEdge(edge) {
-    appendLine(this.fileEdges, { ...edge, ts: Date.now() });
+    const pos = appendLine(this.fileEdges, { ...edge, ts: Date.now() });
+    if (pos) this._edgeBytes = pos.end;
     this._edgeLines++;
     this._writesSinceIndex++;
   }
@@ -2468,7 +2489,8 @@ class NebulaMemory {
     if (ma) ma.delete(edge.b);
     const mb = this.adj.get(edge.b);
     if (mb) mb.delete(edge.a);
-    appendLine(this.fileEdges, { a: edge.a, b: edge.b, deleted: true, ts: Date.now() });
+    const pos = appendLine(this.fileEdges, { a: edge.a, b: edge.b, deleted: true, ts: Date.now() });
+    if (pos) this._edgeBytes = pos.end;
     this._edgeLines++;
     this._writesSinceIndex++;
   }
@@ -2671,6 +2693,7 @@ class NebulaMemory {
       }
       atomicWrite(this.fileNodes, lines.length ? lines.join('\n') + '\n' : '');
       this._nodeLines = lines.length;
+      this._nodeBytes = off;   // off 已经累加到「全部重写后的总字节数」
       this._thinDirty = true;
       this._log('info', `compacted nodes.jsonl -> ${lines.length} lines`);
     }
@@ -2680,6 +2703,7 @@ class NebulaMemory {
       for (const e of this.edgeMap.values()) lines.push(JSON.stringify(e));
       atomicWrite(this.fileEdges, lines.length ? lines.join('\n') + '\n' : '');
       this._edgeLines = lines.length;
+      this._edgeBytes = sizeOf(this.fileEdges);
       this._log('info', `compacted edges.jsonl -> ${lines.length} lines`);
     }
   }
