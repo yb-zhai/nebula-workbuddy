@@ -42,6 +42,7 @@ const fragmentsView = require('./fragments.cjs');
 const recallSynonyms = require('./synonyms.cjs');
 const profileRecall = require('./profile-recall.cjs');
 const typoCorrect = require('./typo-fix.cjs');
+const pii = require('./pii.cjs');
 
 const { LAYER, EDGE_KIND, SUMMARY_KIND } = dynamics;
 
@@ -80,6 +81,7 @@ const DEFAULTS = {
   dormantDays: 60, // 超过这么多天没访问的 episode 标记 dormant（不删除）
   dormantPenalty: 0.55, // dormant 节点在检索里的乘子
   dedupeThreshold: 0.92, // remember 去重阈值（同 kind、tf-idf 余弦）
+  redact: 'on', // 写入前敏感信息脱敏：'on'（默认替换）| 'off'（完全关闭）| 'report'（只统计）
   consolidateThreshold: 0.85, // episode 聚合阈值
   consolidateMinCluster: 2,
   consolidateMaxCluster: 12,
@@ -902,7 +904,11 @@ class NebulaMemory {
   async remember(input = {}) {
     this._assertReady();
     // 超长文本自动切块（2026-11-23 修复静默截断：原实现直接 slice(0, 2000)）
-    const raw = cleanText(input.text);
+    const cleaned = cleanText(input.text);
+    // 敏感信息脱敏：必须在**算词频之前**（否则原文 token 进倒排索引）且
+    // 在**长文分块之前**（否则跨行私钥块会被从中间切断，正则就匹配不到了）
+    const redacted = this._redactForWrite(cleaned);
+    const raw = redacted.text;
     const chunks = splitText(raw, MAX_TEXT);
     if (chunks.length > 1) {
       const docId = `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -913,6 +919,7 @@ class NebulaMemory {
           ...input,
           text: chunks[i],
           _noDedupe: true,
+          _redactTypes: redacted.types,
           meta: { ...(input.meta || {}), docId, chunkIndex: i, chunkTotal: chunks.length },
         });
         ids.push(r.id);
@@ -927,7 +934,7 @@ class NebulaMemory {
       }
       return { id: ids[0], ids, deduped: false, chunks: chunks.length, docId, node: this._publicNode(this.nodes.get(ids[0])) };
     }
-    return this._rememberOne(input);
+    return this._rememberOne({ ...input, text: raw, _redactTypes: redacted.types });
   }
 
   /** 单条写入（被 remember 调用；超长已在调用方切块）。 */
@@ -2802,6 +2809,25 @@ class NebulaMemory {
   // 内部：构造 / 巩固 / 统计
   // -------------------------------------------------------------------------
 
+  /**
+   * 写入前脱敏。opts.redact 三态：
+   *   'on'（默认）替换为占位符；'report' 只记日志不改；'off' 完全跳过。
+   * @param {string} text
+   * @returns {{text:string, types:string[]}}
+   */
+  _redactForWrite(text) {
+    const mode = this.opts.redact === 'off' ? 'off' : this.opts.redact === 'report' ? 'report' : 'on';
+    if (mode === 'off') return { text, types: [] };
+    const r = pii.redact(text, { mode });
+    if (r.hits > 0) {
+      this._log(
+        'info',
+        `redact: 命中 ${r.types.join(',')}（${mode === 'report' ? '仅报告未修改' : '已替换为占位符'}）`
+      );
+    }
+    return { text: r.text, types: r.types };
+  }
+
   _buildRecord(input) {
     // cleanText 处理空白/不可见字符（始终执行）。
     // 清洗思考标签/工具原始输出是可选的：由 opts.sanitizeContent 控制，
@@ -2847,6 +2873,10 @@ class NebulaMemory {
       deleted: false,
       _tf: null,
     };
+    // 脱敏审计痕迹：只记录类型，不记录原值（便于「这条被改过什么」可追溯）
+    if (Array.isArray(input._redactTypes) && input._redactTypes.length) {
+      node.meta = { ...(node.meta || {}), redacted: input._redactTypes.slice() };
+    }
     return node;
   }
 
