@@ -2,7 +2,7 @@
 
 ![WorkBuddy 本地记忆连接器](https://raw.githubusercontent.com/yb-zhai/nebula-workbuddy/master/docs/cover-workbuddy.png)
 
-> 作者：**yb-zhai** ｜ 仓库：<https://github.com/yb-zhai/nebula-workbuddy>
+> 作者：**yb-zhai** ｜ 产品详细技术支持请移步 <https://github.com/yb-zhai/agent-memory>
 
 **记忆星云的 WorkBuddy 版 MCP Server** —— 零依赖、纯本地、离线可用的 Agent 长期记忆，
 通过标准 MCP（stdio JSON-RPC 2.0）接进 WorkBuddy，并把 WorkBuddy 自己的历史会话导进记忆库。
