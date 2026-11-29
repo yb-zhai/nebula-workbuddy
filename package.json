@@ -36,6 +36,10 @@
     "type": "git",
     "url": "git+https://github.com/yb-zhai/nebula-workbuddy.git"
   },
+  "homepage": "https://github.com/yb-zhai/agent-memory#readme",
+  "bugs": {
+    "url": "https://github.com/yb-zhai/agent-memory/issues"
+  },
   "scripts": {
     "start": "node mcp-server.mjs",
     "verify": "node verify.mjs",
