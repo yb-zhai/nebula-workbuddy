@@ -41,6 +41,45 @@ function isPersonalQuery(query) {
 }
 
 /**
+ * 功能虚词 bigram：这些词在任何中文句子里都高频出现，
+ * 不能用来判断「query 与画像节点是否同一个话题」。
+ * （2026-11-29 加：没有这层过滤时，「我平时喝什么咖啡」会因为「我平/平时/什么」
+ *   跟画像节点「孩子上二年级」之外的高重要度 fact 撞上而被污染）
+ */
+const FUNCTION_STEMS = [
+  '什么', '怎么', '为什', '多少', '哪个', '哪家', '是不', '有什',
+  '我平', '平时', '我的', '我叫', '我是', '我喜', '喜欢', '习惯', '偏好', '爱好',
+  '一些', '这个', '那个', '现在', '今天', '时候',
+];
+
+/** 取文本的 2~3 字 n-gram 集合（纯字符切分，不做分词，零依赖） */
+function gramsOf(text, maxLen = 3) {
+  const out = new Set();
+  for (const seg of String(text || '').split(/[^\u4e00-\u9fa5A-Za-z0-9]+/)) {
+    for (let len = 2; len <= maxLen; len++) {
+      for (let i = 0; i + len <= seg.length; i++) out.add(seg.slice(i, i + len));
+    }
+  }
+  return out;
+}
+
+/**
+ * 画像节点是否与 query 属于同一话题。
+ *
+ * 规则：两者至少有一个**非功能虚词**的 n-gram 交集。
+ * 只有同话题时才反哺——否则「用户的名字是李雷」这种高重要度身份节点
+ * 会在任何个人化提问里被注入，把无关的画像词塞进查询。
+ */
+function sharesTopic(queryGrams, nodeText) {
+  for (const g of gramsOf(nodeText)) {
+    // 含功能词干的 n-gram 一律不算实义（否则 3-gram「我平时」会被当成话题交集）
+    if (FUNCTION_STEMS.some((s) => g.includes(s))) continue;
+    if (queryGrams.has(g)) return true;
+  }
+  return false;
+}
+
+/**
  * 收集库里的画像/摘要节点文本（最多 N 条，按 importance 降序）。
  * @param {any} mem NebulaMemory 实例
  * @param {number} [maxNodes=3]
@@ -78,11 +117,16 @@ function boostPersonalQuery(mem, query, opts = {}) {
   const nodes = collectProfileNodes(mem, maxNodes);
   if (!nodes.length) return { boosted: false, reason: 'no-profile', tokens: [] };
 
+  // 相关性闸门：只有与 query 同话题的画像节点才参与反哺
+  const queryGrams = gramsOf(query);
+  const relevant = nodes.filter((n) => sharesTopic(queryGrams, n.text));
+  if (!relevant.length) return { boosted: false, reason: 'off-topic', tokens: [] };
+
   // 从画像节点文本里抽关键词（用简单的二元切分 + 过滤停用词）
   const STOP = new Set(['的', '了', '是', '在', '有', '和', '与', '我', '你', '他', '她', '这', '那', '就', '也', '都', '很', '个', '上', '下', '中', '为', '对', '从', '到', '把', '被', '让', '给', '但', '而', '或', '如果', '因为', '所以', '一个', '我们', '你们', '他们']);
   const tokens = [];
   const seen = new Set();
-  for (const node of nodes) {
+  for (const node of relevant) {
     const text = String(node.text || '');
     // 中文按 2-4 字滑窗取词组（比单字有区分度，比整句更可匹配）
     for (const seg of text.split(/[，。；：、\s\n|（）()\[\]【】"'"'']+/)) {
@@ -106,4 +150,4 @@ function boostPersonalQuery(mem, query, opts = {}) {
   return { boosted: tokens.length > 0, reason: 'personal', tokens };
 }
 
-module.exports = { isPersonalQuery, collectProfileNodes, boostPersonalQuery, PERSONAL_PATTERNS };
+module.exports = { isPersonalQuery, collectProfileNodes, boostPersonalQuery, PERSONAL_PATTERNS, gramsOf, sharesTopic, FUNCTION_STEMS };
