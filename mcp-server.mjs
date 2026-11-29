@@ -40,7 +40,11 @@ const require = createRequire(import.meta.url)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const { NebulaMemory } = require(path.join(__dirname, 'memory', 'store.cjs'))
 
-const VERSION = '1.0.8'
+const VERSION = '1.0.9'
+
+// 多进程/多 agent 共用同一目录时打开：每次 recall 前增量吸收别的进程追加的行。
+// 单进程内读写本来就是实时的，开不开都一样（只是多一次 stat）。
+const ENGINE_OPTS = { watchExternalWrites: process.env.NEBULA_WATCH_EXTERNAL_WRITES === '1' }
 const SERVER_INFO = { name: 'nebula-workbuddy-mcp', version: VERSION }
 
 // ── 配置 ────────────────────────────────────────────────────────────────
@@ -70,7 +74,7 @@ function normalizeNamespace(ns) {
 async function getMemory(ns) {
   if (ns == null) return null
   if (!memCache.has(ns)) {
-    const m = new NebulaMemory({ dir: path.join(NS_ROOT, ns), log: () => {} })
+    const m = new NebulaMemory({ dir: path.join(NS_ROOT, ns), log: () => {}, options: ENGINE_OPTS })
     await m.init()
     memCache.set(ns, m)
   }
@@ -331,7 +335,7 @@ function parseArgs(argv) {
 async function runCli(argv) {
   const cmd = argv[0]
   const args = parseArgs(argv.slice(1))
-  const mem = new NebulaMemory({ dir: args.dir ? path.resolve(String(args.dir)) : DATA_DIR, log: () => {} })
+  const mem = new NebulaMemory({ dir: args.dir ? path.resolve(String(args.dir)) : DATA_DIR, log: () => {}, options: ENGINE_OPTS })
   await mem.init()
 
   if (cmd === 'info') {
@@ -365,7 +369,7 @@ async function main() {
     return runCli(process.argv.slice(2))
   }
 
-  const defaultMem = new NebulaMemory({ dir: DATA_DIR, log: () => {} })
+  const defaultMem = new NebulaMemory({ dir: DATA_DIR, log: () => {}, options: ENGINE_OPTS })
   await defaultMem.init()
 
   readStdinLines(async (line) => {

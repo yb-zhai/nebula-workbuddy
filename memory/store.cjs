@@ -82,6 +82,10 @@ const DEFAULTS = {
   dormantPenalty: 0.55, // dormant 节点在检索里的乘子
   dedupeThreshold: 0.92, // remember 去重阈值（同 kind、tf-idf 余弦）
   redact: 'on', // 写入前敏感信息脱敏：'on'（默认替换）| 'off'（完全关闭）| 'report'（只统计）
+  // 每次 recall 前检查 jsonl 是否被「别的进程」追加过，是就增量吸收。
+  // ⚠️ 只对多进程/多 agent 共用同一目录的场景有意义：
+  //    单进程内的读写本来就是实时的，开不开都一样（只是多一次 stat）。
+  watchExternalWrites: false,
   consolidateThreshold: 0.85, // episode 聚合阈值
   consolidateMinCluster: 2,
   consolidateMaxCluster: 12,
@@ -581,6 +585,33 @@ function isPidAlive(pid) {
 }
 
 /** 追加一行（append 只写一行，崩溃最多丢最后一行，读入时会当坏行跳过） */
+/** 数一个文件里有多少个换行（只看字节，不解析 JSON） */
+function countNewlines(file) {
+  let buf;
+  try {
+    buf = fs.readFileSync(file);
+  } catch {
+    return 0;
+  }
+  let n = 0;
+  let i = -1;
+  while ((i = buf.indexOf(10, i + 1)) !== -1) n++;
+  return n;
+}
+
+function readRange(file, from, to) {
+  const len = Math.max(0, to - from);
+  if (!len) return Buffer.alloc(0);
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(len);
+    const n = fs.readSync(fd, buf, 0, len, from);
+    return buf.subarray(0, n);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function fileBytes(file) {
   try {
     return fs.statSync(file).size;
@@ -591,23 +622,22 @@ function fileBytes(file) {
 
 function appendLine(file, obj) {
   // 返回这一行在文件里的字节区间，供薄索引记录原文位置（懒加载用）。
-  // 先取文件长度当偏移：单进程追加写，长度即下一次写入的起点。
-  let off = 0;
-  try {
-    off = fs.statSync(file).size;
-  } catch {
-    off = 0;
-  }
   const data = JSON.stringify(obj) + '\n';
   const len = Buffer.byteLength(data, 'utf8');
+  // 先写再定位：O_APPEND 保证这次写在文件末尾的一段连续区间，
+  // 起点 = 写完后的大小 - 本行字节数。
+  // 旧实现是「先 stat 再写」——多进程同时写时 stat 到的位置会过期，
+  // 记进薄索引的偏移就是错的，懒加载会把别人那行的原文读给你（2026-11-30 修）。
   const fd = fs.openSync(file, 'a');
+  let end = 0;
   try {
     fs.writeSync(fd, data, null, 'utf8');
+    end = fs.fstatSync(fd).size;
   } finally {
     fs.closeSync(fd);
   }
   // len 去掉行尾换行，只覆盖 JSON 本体；end 是下一行的起点字节位置
-  return { off, len: len - 1, end: off + len };
+  return { off: Math.max(0, end - len), len: len - 1, end };
 }
 
 /** 人类可读的时间差（renderContext 用） */
@@ -694,6 +724,9 @@ class NebulaMemory {
     // 「内容少、大小新」的假自洽索引，把别人新写的记录静默吞掉（2026-11-30 踩到）。
     this._nodeBytes = 0;
     this._edgeBytes = 0;
+    // 见过「别的进程追加」吗？见过就永不写薄索引 —— 并发下本实例的节点视图是残缺的，
+    // 写出来的薄索引会「大小对、行数少」，把别人写的行静默吞掉（2026-11-30 并发实测）。
+    this._sawExternalAppend = false;
     this._badLines = 0;
     this._indexDirty = true;
     this._indexMeta = null;
@@ -1043,8 +1076,152 @@ class NebulaMemory {
    *          includeDormant?:boolean, includeArchived?:boolean, trackAccess?:boolean, debug?:boolean}} [options]
    * @returns {Promise<Array<Object>>}
    */
+  /**
+   * 增量吸收「别的进程刚追加」的节点/边。只在 opts.watchExternalWrites=true 时由 recall 调用。
+   * 判定依据是字节边界：比本实例已知的大 → 读尾部增量；变小 → 说明别人压缩重写过，全量重载。
+   * @returns {{changed:boolean, reloaded?:boolean}}
+   */
+  _syncExternalAppends() {
+    if (!this._ready) return { changed: false };
+    const nodeSize = fileBytes(this.fileNodes);
+    const edgeSize = fileBytes(this.fileEdges);
+    if (nodeSize < this._nodeBytes || edgeSize < this._edgeBytes) {
+      this._reloadFromDisk();
+      return { changed: true, reloaded: true };
+    }
+    let changed = false;
+
+    if (nodeSize > this._nodeBytes) {
+      const from = this._nodeBytes;
+      const text = readRange(this.fileNodes, from, nodeSize).toString('utf8');
+      let pos = 0;
+      let consumed = 0;
+      let lines = 0;
+      for (;;) {
+        const nl = text.indexOf('\n', pos);
+        if (nl < 0) break; // 只处理完整行：末尾半行可能正在被别的进程写
+        const line = text.slice(pos, nl);
+        const len = Buffer.byteLength(line, 'utf8');
+        const off = from + consumed;
+        pos = nl + 1;
+        consumed += len + 1;
+        lines++;
+        if (!line.trim()) continue;
+        let obj;
+        try {
+          obj = JSON.parse(line);
+        } catch {
+          this._badLines++;
+          continue;
+        }
+        if (!obj || obj.id == null || typeof obj.text !== 'string') {
+          this._badLines++;
+          continue;
+        }
+        const id = String(obj.id);
+        this._raw.set(id, obj);
+        const existing = this.nodes.get(id);
+        if (existing) this._unindexNode(existing);
+        if (obj.deleted) {
+          this.nodes.delete(id);
+        } else {
+          const node = this._adopt(obj);
+          if (node) {
+            node._tf = this._tfFor(node);
+            this._indexNode(node);
+            this.nodes.set(id, node);
+          } else {
+            this.nodes.delete(id);
+          }
+        }
+      }
+      this._nodeBytes = from + consumed;
+      this._nodeLines += lines;
+      changed = true;
+    }
+
+    if (edgeSize > this._edgeBytes) {
+      const from = this._edgeBytes;
+      const text = readRange(this.fileEdges, from, edgeSize).toString('utf8');
+      let pos = 0;
+      let consumed = 0;
+      let lines = 0;
+      for (;;) {
+        const nl = text.indexOf('\n', pos);
+        if (nl < 0) break;
+        const line = text.slice(pos, nl);
+        const len = Buffer.byteLength(line, 'utf8');
+        pos = nl + 1;
+        consumed += len + 1;
+        lines++;
+        if (!line.trim()) continue;
+        let obj;
+        try {
+          obj = JSON.parse(line);
+        } catch {
+          this._badLines++;
+          continue;
+        }
+        if (!obj || obj.a == null || obj.b == null) {
+          this._badLines++;
+          continue;
+        }
+        const a = String(obj.a);
+        const b = String(obj.b);
+        if (!a || !b || a === b) continue;
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        const key = edgeKey(lo, hi);
+        if (obj.deleted) {
+          const e = this.edgeMap.get(key);
+          if (e) {
+            this.edgeMap.delete(key);
+            const ma = this.adj.get(e.a);
+            if (ma) ma.delete(e.b);
+            const mb = this.adj.get(e.b);
+            if (mb) mb.delete(e.a);
+          }
+        } else {
+          const edge = {
+            a: lo,
+            b: hi,
+            w: clamp(num(obj.w, 1), 0.01, 10),
+            kind: dynamics.isValidEdgeKind(obj.kind) ? obj.kind : EDGE_KIND.SEMANTIC,
+            lastFired: num(obj.lastFired, Date.now()),
+            fireCount: num(obj.fireCount, 1),
+          };
+          this.edgeMap.set(key, edge);
+          this._applyEdgeToAdj(edge);
+        }
+      }
+      this._edgeBytes = from + consumed;
+      this._edgeLines += lines;
+      changed = true;
+    }
+
+    if (changed) {
+      this.version++;
+      this._dfVersion++;
+      this._indexDirty = true;
+      this._log('debug', `external appends absorbed: nodes=${this.nodes.size} edges=${this.edgeMap.size}`);
+    }
+    return { changed };
+  }
+
+  /** 文件被别的进程压缩/重写过（字节变少）→ 偏移全失效，全量重载 */
+  _reloadFromDisk() {
+    this._thin = false;
+    this._loadNodes();
+    this._loadEdges();
+    this._rebuildDerived();
+    this._loadIndexSnapshotMeta();
+    this.version++;
+    this._log('info', `external rewrite detected → full reload: nodes=${this.nodes.size}`);
+  }
+
   async recall(query, options = {}) {
     this._assertReady();
+    // 多进程共用目录时，先把别的进程刚追加的行吸收进来（默认关；单进程不需要）
+    if (this.opts.watchExternalWrites === true) this._syncExternalAppends();
     // 2026-11-23：加错别字纠正 + 同义词 + 画像反哺扩展。
     // 注意：recall() 与 recallFragments()/runRecall() 是两条独立路径，
     // 扩展必须在这里也算一遍，否则 MCP/API 侧（走 recall）享受不到。
@@ -2014,10 +2191,19 @@ class NebulaMemory {
     };
     const nodeBytes = sizeOf(this.fileNodes);
     const edgeBytes = sizeOf(this.fileEdges);
-    if (payload.nodeBytes !== nodeBytes || payload.edgeBytes !== edgeBytes) {
+    // 大小相等还不够：并发写时「最后一个写者」的文件大小会等于实际大小，
+    // 但它的节点视图可能少了别人写的行 → 必须再比行数。
+    const nodeLines = countNewlines(this.fileNodes);
+    const edgeLines = countNewlines(this.fileEdges);
+    if (
+      payload.nodeBytes !== nodeBytes ||
+      payload.edgeBytes !== edgeBytes ||
+      num(payload.nodeLines, -1) !== nodeLines ||
+      num(payload.edgeLines, -1) !== edgeLines
+    ) {
       this._log(
         'info',
-        `index.thin.json 位点不符（nodes ${payload.nodeBytes}→${nodeBytes}, edges ${payload.edgeBytes}→${edgeBytes}），全量重建`
+        `index.thin.json 位点不符（nodes ${payload.nodeBytes}→${nodeBytes} / 行 ${payload.nodeLines}→${nodeLines}, edges ${payload.edgeBytes}→${edgeBytes} / 行 ${payload.edgeLines}→${edgeLines}），全量重建`
       );
       return null;
     }
@@ -2279,6 +2465,12 @@ class NebulaMemory {
    * 只写骨架：元数据 + 词频 + 原文偏移 + 边表，绝不写原文。
    */
   _writeThinIndex() {
+    if (this._sawExternalAppend) {
+      // 本实例的 nodes 视图缺了别人写的行，写出去就是「大小对、行数少」的假索引。
+      // 放弃写：让磁盘上那份旧索引继续失效，下一个进程会全量重建（慢一次，但数据不丢）。
+      this._log('info', 'skip thin index: external appends were observed (view is incomplete)');
+      return;
+    }
     const sizeOf = (f) => {
       try {
         return fs.statSync(f).size;
@@ -2430,6 +2622,8 @@ class NebulaMemory {
 
   _appendNode(n) {
     const rec = this._publicNode(n);
+    // 写之前先看：文件比我以为的长 → 别的进程追加过，我的视图已经不全
+    if (this._nodeBytes > 0 && fileBytes(this.fileNodes) !== this._nodeBytes) this._sawExternalAppend = true;
     const pos = appendLine(this.fileNodes, rec);
     if (pos) this._nodeBytes = pos.end;
     // 记下这一行的位置：薄索引写盘时要用它做原文懒加载
@@ -2467,6 +2661,7 @@ class NebulaMemory {
 
   /** 追加一行边记录（同一对端点后写覆盖先写） */
   _saveEdge(edge) {
+    if (this._edgeBytes > 0 && fileBytes(this.fileEdges) !== this._edgeBytes) this._sawExternalAppend = true;
     const pos = appendLine(this.fileEdges, { ...edge, ts: Date.now() });
     if (pos) this._edgeBytes = pos.end;
     this._edgeLines++;
@@ -2703,7 +2898,7 @@ class NebulaMemory {
       for (const e of this.edgeMap.values()) lines.push(JSON.stringify(e));
       atomicWrite(this.fileEdges, lines.length ? lines.join('\n') + '\n' : '');
       this._edgeLines = lines.length;
-      this._edgeBytes = sizeOf(this.fileEdges);
+      this._edgeBytes = fileBytes(this.fileEdges);
       this._log('info', `compacted edges.jsonl -> ${lines.length} lines`);
     }
   }
