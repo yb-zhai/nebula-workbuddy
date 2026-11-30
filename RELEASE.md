@@ -94,7 +94,7 @@ npm 的策略时间线：
 
 | 版本 | 内容 | 与上一版的差异（按 npm tarball 实测，不是凭记忆） |
 |---|---|---|
-| `0.0.0-stage` | **npm 生成的占位版本，不是发布内容** | `package.json` 里 `stub: true`，包里只有 package.json + 一行说明；自动生成于 1.0.0 之前 76 秒，已用 `npm deprecate` 标注（registry 上 `deprecated` 字段有提示）。不指向 `latest`，`npx` / `npm install` 不会选它，但 `npm view <包> versions` 会列出来 —— **别当成一次真实发版** |
+| `0.0.0-stage` | **npm 生成的占位版本，不是发布内容** | `package.json` 里 `stub: true`，包里只有 package.json 和一个占位说明（无任何代码）；自动生成于 1.0.0 之前 76 秒，已用 `npm deprecate` 标注（registry 上 `deprecated` 字段有提示）。不指向 `latest`，`npx` / `npm install` 不会选它，但 `npm view <包> versions` 会列出来 —— **别当成一次真实发版** |
 | 1.0.0 | 首个 WorkBuddy 专用 MCP | 首个发布，8 工具齐全（含 `import_workbuddy` / `workbuddy_info`） |
 | 1.0.1 | **仅版本号四处同步**，无功能/文档改动 | `mcp-server.mjs` ±1 行（`VERSION`）、`package.json` ±2 行；**README 与 1.0.0 零差异**（本表此前记成「npx 接入文档」，是错的） |
 | 1.0.2 | 接入改为 npx 零安装优先 | README +46/−18 行 |
@@ -132,8 +132,8 @@ for ($i = 1; $i -le 11; $i++) {
 }
 ```
 
-发下一个版本后，记得**在本表末尾追加一行**，并把差异列填上（`npm pack` 出来的 tgz 与
-registry 上的一致，可直接用来 diff）。
+发下一个版本后，记得**在本表末尾追加一行**，并把差异列填上：`npm pack` 产出的 tgz 文件清单与发布内容相同，
+可以直接拿它当「上一版」的对照物（不必等 registry 公开后再下载）。
 
 ## 五、发布前自检清单
 
