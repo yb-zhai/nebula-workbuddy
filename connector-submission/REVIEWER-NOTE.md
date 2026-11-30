@@ -11,7 +11,7 @@
 ```text
 本连接器为本地 stdio MCP，无服务端、无需公网，用户侧零安装（npx + runtime.node 由
 WorkBuddy 托管 Node）。验证：npx -y nebula-workbuddy-mcp info 应输出 JSON、退出码 0；
-接入后握手返回 8 个工具。纯本地、无认证、数据不出本机。包已发布 nebula-workbuddy-mcp@1.0.9。
+接入后握手返回 8 个工具。纯本地、无认证、数据不出本机。包已发布 nebula-workbuddy-mcp@1.0.10。
 ```
 
 ### 标准版（634 字，备注框够用时用这个）
@@ -183,7 +183,7 @@ A：`recall`（检索）、`remember`（写入）、`recall_context`（生成可
 
 | 项 | 值 |
 |---|---|
-| npm 包 | `nebula-workbuddy-mcp@1.0.9`（公开） |
+| npm 包 | `nebula-workbuddy-mcp@1.0.10`（公开） |
 | 源码仓库 | https://github.com/yb-zhai/nebula-workbuddy |
 | 许可证 | MIT |
 | 依赖数量 | **0**（纯 Node 标准库） |
