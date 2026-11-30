@@ -92,23 +92,48 @@ npm 的策略时间线：
 
 ## 四、版本历史
 
-| 版本 | 内容 | 备注 |
+| 版本 | 内容 | 与上一版的差异（按 npm tarball 实测，不是凭记忆） |
 |---|---|---|
-| 1.0.0 | 首个 WorkBuddy 专用 MCP | |
-| 1.0.1 | npx 接入文档 | |
-| 1.0.2 | 接入改为 npx 零安装优先 | |
-| **1.0.3** | **npm 页面门面更新**：封面图、15 页评测链接、完整许可章节、官方市场门槛说明 | 纯文档改动，功能同 1.0.2 |
-| 1.0.4 | 误发（排查 staged 时测试用的重复版本） | 与 1.0.3 内容完全相同；非 latest，未删除（403） |
-| **1.0.5** | **引擎对齐上游 agent-memory 2.1.0**：同步薄索引与 typo-fix / synonyms / profile-recall | 冷启动显著下降；引擎与 nebula-memory-mcp 1.2.2 一致 |
-| **1.0.6** | **画像反哺加相关性闸门**（上游 2.1.1）：身份节点不再污染无关的个人化查询 | 引擎与 nebula-memory-mcp 1.2.3 一致 |
-| **1.0.7** | **引擎跟进 PII 脱敏**（上游 2.2.0）：API Key / 账号密码 / 手机号 / 身份证写入前自动替换为占位符 | 引擎与 nebula-memory-mcp 1.2.4 一致 |
-| **1.0.8** | **引擎跟进薄索引一致性修复**（上游 2.2.1）：多进程共用目录时，旧视图进程不再写坏薄索引；同时 package.json 首次带上 homepage/bugs | 引擎与 nebula-memory-mcp 1.2.5 一致 |
-| **1.0.9** | **引擎跟进 2.3.0**：新增 `watchExternalWrites` 开关（多进程下不重启也能看到别人新写入）；并发写偏移与薄索引校验修复 | 引擎与 nebula-memory-mcp 1.2.6 一致 |
-| **1.0.10** | **引擎跟进 2.4.0（Sleep Cycle）**：低峰期纯规则保洁（断边 / 寒暄归档 / 物理压实，0 token）；`close()` 时低频自动调度 | 引擎与 nebula-memory-mcp 1.3.1 一致；WorkBuddy 侧不暴露开关 |
-| **1.0.11** | **引擎跟进 2.5.0（冲突裁决）**：新增 `conflict.cjs`，写入时识别「同主体、同谓词、极性相反」的旧陈述并标 `superseded`（只降权不删除） | 引擎与 nebula-memory-mcp 1.3.2 一致；召回默认过滤，`includeSuperseded` 未暴露 |
+| `0.0.0-stage` | **npm 生成的占位版本，不是发布内容** | `package.json` 里 `stub: true`，包里只有 package.json + 一行说明；自动生成于 1.0.0 之前 76 秒，已用 `npm deprecate` 标注（registry 上 `deprecated` 字段有提示）。不指向 `latest`，`npx` / `npm install` 不会选它，但 `npm view <包> versions` 会列出来 —— **别当成一次真实发版** |
+| 1.0.0 | 首个 WorkBuddy 专用 MCP | 首个发布，8 工具齐全（含 `import_workbuddy` / `workbuddy_info`） |
+| 1.0.1 | **仅版本号四处同步**，无功能/文档改动 | `mcp-server.mjs` ±1 行（`VERSION`）、`package.json` ±2 行；**README 与 1.0.0 零差异**（本表此前记成「npx 接入文档」，是错的） |
+| 1.0.2 | 接入改为 npx 零安装优先 | README +46/−18 行 |
+| **1.0.3** | **npm 页面门面更新**：封面图、15 页评测链接、完整许可章节、官方市场门槛说明 | 纯文档改动，功能同 1.0.2（README +26/−5） |
+| 1.0.4 | 误发（排查 staged 时测试用的重复版本） | **只改了 `package.json` 的版本号**（±1 行），其余与 1.0.3 完全相同；非 latest，未删除（403） |
+| **1.0.5** | **引擎对齐上游 agent-memory 2.1.0**：同步薄索引与 typo-fix / synonyms / profile-recall | `store.cjs` +747/−18；新增 profile-recall / synonyms / typo-fix 三个模块；冷启动显著下降；引擎与 nebula-memory-mcp 1.2.2 一致 |
+| **1.0.6** | **画像反哺加相关性闸门**（上游 2.1.1）：身份节点不再污染无关的个人化查询 | `profile-recall.cjs` +46/−2；引擎与 nebula-memory-mcp 1.2.3 一致 |
+| **1.0.7** | **引擎跟进 PII 脱敏**（上游 2.2.0）：API Key / 账号密码 / 手机号 / 身份证写入前自动替换为占位符 | 新增 `pii.cjs`（167 行）+ `store.cjs` 32/2；引擎与 nebula-memory-mcp 1.2.4 一致 |
+| **1.0.8** | **引擎跟进薄索引一致性修复**（上游 2.2.1）：多进程共用目录时，旧视图进程不再写坏薄索引；同时 package.json 首次带上 homepage/bugs | `store.cjs` 30/6、`package.json` 5/1；引擎与 nebula-memory-mcp 1.2.5 一致 |
+| **1.0.9** | **引擎跟进 2.3.0**：新增 `watchExternalWrites` 开关（多进程下不重启也能看到别人新写入）；并发写偏移与薄索引校验修复 | `mcp-server.mjs` 8/4（接线 `ENGINE_OPTS`，读环境变量 `NEBULA_WATCH_EXTERNAL_WRITES=1`）、`store.cjs` 206/11；引擎与 nebula-memory-mcp 1.2.6 一致 |
+| **1.0.10** | **引擎跟进 2.4.0（Sleep Cycle）**：低峰期纯规则保洁（断边 / 寒暄归档 / 物理压实，0 token）；`close()` 时低频自动调度 | `store.cjs` +124/−0；引擎与 nebula-memory-mcp 1.3.1 一致；WorkBuddy 侧不暴露开关 |
+| **1.0.11** | **引擎跟进 2.5.0（冲突裁决）**：新增 `conflict.cjs`，写入时识别「同主体、同谓词、极性相反」的旧陈述并标 `superseded`（只降权不删除） | 新增 `conflict.cjs`（121 行）+ `store.cjs` 46/2 + `recall.cjs` 2/0；引擎与 nebula-memory-mcp 1.3.2 一致；召回默认过滤，`includeSuperseded` 未暴露 |
 
 > **1.0.4 是误发占号版本**（排查 staged 窗口时重复发了一次，内容与 1.0.3 相同，`npm unpublish` 被 403），
 > 所以版本号从 1.0.3 直接跳到 1.0.5 续上，**不影响后续发版**。
+
+### 本表怎么核对（表里数字的来源）
+
+版本内容一律**逐版 diff npm tarball**，不靠发版时的记忆。做法是解出每个版本的包，与上一版比
+「实际改了哪些文件、各改多少行」（`新增 / 删除 / 文件`）；`git diff --no-index` 在有差异时退出码为 1，
+属预期。2026-11-30 跑过一遍，registry 上的 12 个正式版本与本表**一一对应，无遗漏**：
+
+```powershell
+$dst = "$env:TEMP\wb-tarballs"; $base = 'https://registry.npmjs.org/nebula-workbuddy-mcp/-/nebula-workbuddy-mcp-'
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+foreach ($n in 0..11) {
+  $v = "1.0.$n"
+  Invoke-WebRequest -Uri "$base$v.tgz" -OutFile "$dst\$v.tgz" -UseBasicParsing
+  New-Item -ItemType Directory -Force -Path "$dst\$v" | Out-Null
+  tar -xzf "$dst\$v.tgz" -C "$dst\$v"
+}
+for ($i = 1; $i -le 11; $i++) {
+  Write-Host "=== 1.0.$($i-1) -> 1.0.$i ==="
+  git diff --no-index --numstat "$dst\1.0.$($i-1)\package" "$dst\1.0.$i\package" 2>$null
+}
+```
+
+发下一个版本后，记得**在本表末尾追加一行**，并把差异列填上（`npm pack` 出来的 tgz 与
+registry 上的一致，可直接用来 diff）。
 
 ## 五、发布前自检清单
 
@@ -120,6 +145,8 @@ npm 的策略时间线：
 - [ ] `package.json` 的 `version`、`repository`、`author` 正确
 - [ ] 提交信息用 Conventional Commits（`chore(release): x.y.z`）
 - [ ] README「引擎来源与上游同步」的版本线对照表已更新（记录基于哪个上游版本）
+- [ ] **本文件第四节的版本历史表已追加本版一行**（内容 + 与上一版的 tarball diff），
+      `NAMING.md` 顶部「已发布」范围同步到 `x.y.z`
 
 ### 版本号四处同步（2026-11-29 补，因为 1.0.3 漏了）
 
