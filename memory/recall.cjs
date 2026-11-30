@@ -61,6 +61,7 @@ function eligible(node, opts) {
   if (!node || node.deleted) return false;
   if (node.archived && !opts.includeArchived) return false;
   if (node.dormant && !opts.includeDormant && !opts.includeArchived) return false;
+  if (node.meta && node.meta.supersededBy && !opts.includeSuperseded) return false;
   return true;
 }
 
@@ -186,6 +187,7 @@ function runRecall(mem, query, options = {}) {
   const opts = {
     includeArchived: options.includeArchived === true,
     includeDormant: options.includeDormant === true,
+    includeSuperseded: options.includeSuperseded === true,
     hops: options.hops,
     alpha: options.alpha,
     gamma: options.gamma,

@@ -40,7 +40,7 @@ const require = createRequire(import.meta.url)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const { NebulaMemory } = require(path.join(__dirname, 'memory', 'store.cjs'))
 
-const VERSION = '1.0.10'
+const VERSION = '1.0.11'
 
 // 多进程/多 agent 共用同一目录时打开：每次 recall 前增量吸收别的进程追加的行。
 // 单进程内读写本来就是实时的，开不开都一样（只是多一次 stat）。

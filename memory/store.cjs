@@ -43,6 +43,7 @@ const recallSynonyms = require('./synonyms.cjs');
 const profileRecall = require('./profile-recall.cjs');
 const typoCorrect = require('./typo-fix.cjs');
 const pii = require('./pii.cjs');
+const conflict = require('./conflict.cjs');
 
 const { LAYER, EDGE_KIND, SUMMARY_KIND } = dynamics;
 
@@ -94,6 +95,8 @@ const DEFAULTS = {
   sleepEdgeMinWeight: 0.05,
   sleepJunkDays: 30, // 寒暄类节点：这么久没被访问 + importance 极低，才归档
   sleepJunkMaxImportance: 0.05,
+  // 谓词级冲突裁决：写入时识别「同一主体、极性相反」的旧陈述并标 superseded（只降权不删）
+  conflictResolve: true,
   consolidateThreshold: 0.85, // episode 聚合阈值
   consolidateMinCluster: 2,
   consolidateMaxCluster: 12,
@@ -1102,6 +1105,37 @@ class NebulaMemory {
     return this._rememberOne({ ...input, text: raw, _redactTypes: redacted.types });
   }
 
+  /**
+   * 冲突裁决：新记录若与既有记录「同主体、同谓词类、极性相反」，把旧的标 superseded。
+   * 铁律：只降权不删除；importance>=0.9 的永固节点豁免；已经 superseded 的不重复处理。
+   * @returns {{id:string, claim:Object, supersededBy:string[]}|null}
+   */
+  _markConflicts(rec, now) {
+    if (this.opts.conflictResolve === false) return null;
+    const claim = conflict.parseClaim(rec.text);
+    if (!claim) return null;
+    rec.meta = { ...(rec.meta || {}), claim };
+    const superseded = [];
+    for (const old of this.nodes.values()) {
+      if (old.id === rec.id) continue;
+      const c = old.meta && old.meta.claim;
+      if (!c) continue;
+      if (!conflict.isConflict(c, claim)) continue;
+      if (num(old.importance, 0) >= 0.9) continue; // 永固节点豁免
+      if (old.meta.supersededBy) continue;
+      this._unindexNode(old);
+      old.meta = { ...old.meta, supersededBy: rec.id, supersededAt: now };
+      old.importance = clamp(num(old.importance, 0.5) * 0.3, num(this.opts.importanceFloor, 0.02), 1);
+      this._indexNode(old);
+      this._appendNode(old);
+      superseded.push(old.id);
+    }
+    if (superseded.length) {
+      this._log('info', `conflict: "${claim.s}" 的新陈述取代了 ${superseded.length} 条旧记忆`);
+    }
+    return { id: rec.id, claim, supersededBy: superseded };
+  }
+
   /** 单条写入（被 remember 调用；超长已在调用方切块）。 */
   async _rememberOne(input = {}) {
     const rec = this._buildRecord(input);
@@ -1128,7 +1162,7 @@ class NebulaMemory {
       this._indexDirty = true;
       this._maybeFlushIndex();
       this._log('debug', `dedupe hit ${dup.id}`);
-      return { id: dup.id, deduped: true, node: this._publicNode(dup) };
+      return { id: dup.id, deduped: true, node: this._publicNode(dup), superseded: [] };
     }
 
     this.nodes.set(rec.id, rec);
@@ -1138,7 +1172,14 @@ class NebulaMemory {
     this._dfVersion++;
     this._indexDirty = true;
     this._maybeFlushIndex();
-    return { id: rec.id, deduped: false, node: this._publicNode(rec) };
+    // 冲突裁决：必须在新节点已落库之后跑（旧记录的 supersededBy 要指向真实 id）
+    const conflictResult = this._markConflicts(rec, rec.ts);
+    return {
+      id: rec.id,
+      deduped: false,
+      node: this._publicNode(rec),
+      superseded: conflictResult ? conflictResult.supersededBy : [],
+    };
   }
 
   /**
@@ -1386,6 +1427,8 @@ class NebulaMemory {
       if (kinds && !kinds.includes(node.kind)) continue;
       if (options.tag && !node.tags.includes(options.tag)) continue;
       if (!includeArchived && node.archived) continue;
+      // 冲突裁决：被新陈述取代的旧记忆默认不参与召回（includeSuperseded=true 可查历史）
+      if (options.includeSuperseded !== true && node.meta && node.meta.supersededBy) continue;
       if (!includeDormant && node.dormant) continue;
 
       const lexical = this._tfidfCosine(node._tf, qv);
@@ -1802,6 +1845,7 @@ class NebulaMemory {
       topK,
       includeArchived,
       includeDormant,
+      includeSuperseded: options.includeSuperseded === true,
       mmrLambda: num(options.mmrLambda, this.opts.mmrLambda),
       mmrThreshold: num(options.mmrThreshold, this.opts.mmrThreshold),
     });
