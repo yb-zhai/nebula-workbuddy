@@ -86,6 +86,14 @@ const DEFAULTS = {
   // ⚠️ 只对多进程/多 agent 共用同一目录的场景有意义：
   //    单进程内的读写本来就是实时的，开不开都一样（只是多一次 stat）。
   watchExternalWrites: false,
+  // —— 睡眠整理（Sleep Cycle）：纯规则保洁，0 token ——
+  sleepOnClose: true, // close() 时「距上次 > sleepIntervalHours 且节点 > sleepMinNodes」自动跑一次
+  sleepIntervalHours: 24,
+  sleepMinNodes: 5000, // 小库没必要整理，阈值以下不触发
+  sleepEdgeIdleDays: 90, // 边：超过这么久没被触发、权重又极低，才裁
+  sleepEdgeMinWeight: 0.05,
+  sleepJunkDays: 30, // 寒暄类节点：这么久没被访问 + importance 极低，才归档
+  sleepJunkMaxImportance: 0.05,
   consolidateThreshold: 0.85, // episode 聚合阈值
   consolidateMinCluster: 2,
   consolidateMaxCluster: 12,
@@ -755,6 +763,7 @@ class NebulaMemory {
     this._lastConsolidateAt = 0;
     this._lastSummaryRefreshAt = 0; // L3 画像摘要上次刷新的时刻（tick 节流用）
     this._lastTickAt = 0;
+    this._lastSleepAt = 0;
     this._observeTurns = 0;
     this._turnCounter = 0;
     /** 无向边 key 归一（dynamics.js 也通过 mem._edgeKey 使用） */
@@ -830,6 +839,7 @@ class NebulaMemory {
       if (this._indexMeta) {
         this._lastConsolidateAt = num(this._indexMeta.lastConsolidateAt, 0);
         this._lastTickAt = num(this._indexMeta.lastTickAt, 0);
+    this._lastSleepAt = num(this._indexMeta.lastSleepAt, 0);
         this._traceSeq = num(this._indexMeta.traceSeq, 0);
         this._recallTotal = num(this._indexMeta.recallTotal, 0);
         // 首次升级到带计数器的版本时，index meta 里没有 recallTotal；
@@ -864,6 +874,20 @@ class NebulaMemory {
   async close() {
     if (!this._ready) return;
     if (this._autoCompactTimer) { clearTimeout(this._autoCompactTimer); this._autoCompactTimer = null; }
+    // 睡眠整理：低频 + 大库才跑（默认开；opts.sleepOnClose=false 可关）
+    if (this.opts.sleepOnClose !== false) {
+      const interval = num(this.opts.sleepIntervalHours, 24) * 3600000;
+      if (
+        this.nodes.size > num(this.opts.sleepMinNodes, 5000) &&
+        Date.now() - num(this._lastSleepAt, 0) > interval
+      ) {
+        try {
+          await this.sleepCycle({ now: Date.now() });
+        } catch (e) {
+          this._log('warn', `sleepCycle failed (ignored): ${e.message}`);
+        }
+      }
+    }
     this._flushPending();
     this._maybeCompact();
     if (this._traceLines > num(this.opts.traceMax, 200)) this._compactTrace();
@@ -873,6 +897,101 @@ class NebulaMemory {
     this._log('info', `closed dir=${this.dir} nodes=${this.nodes.size} edges=${this.edgeMap.size}`);
     this._ready = false;
     this._closed = true;
+  }
+
+  /**
+   * 睡眠整理（Sleep Cycle）—— 纯规则的本地保洁，0 token。
+   *
+   * 做三件事：① 裁掉「极低权重 + 从未触发 + 长期未动」的边；② 把长期没被访问、
+   * importance 极低的短寒暄节点标记 archived（**不删除**，随时可恢复）；
+   * ③ 有改动就做一次物理压实（重复行合并 + JSONL 重写）。
+   *
+   * 护栏（这些一律不清理）：importance >= 0.9、summary 层、profile 类型、
+   * meta 里带 hindsightSynced / synced / experience / observation 的节点。
+   *
+   * @param {{now?:number, dryRun?:boolean}} [opts]
+   * @returns {Promise<Object>} 统计（dryRun 时不落盘）
+   */
+  async sleepCycle(opts = {}) {
+    this._assertReady();
+    const now = num(opts.now, Date.now());
+    const dryRun = opts.dryRun === true;
+    const DAY = 86400000;
+    const t0 = Date.now();
+    const edgeIdle = num(this.opts.sleepEdgeIdleDays, 90) * DAY;
+    const edgeMinW = num(this.opts.sleepEdgeMinWeight, 0.05);
+    const junkIdle = num(this.opts.sleepJunkDays, 30) * DAY;
+    const junkMaxImp = num(this.opts.sleepJunkMaxImportance, 0.05);
+    const result = {
+      at: now,
+      dryRun,
+      edgesPruned: 0,
+      junkArchived: 0,
+      compacted: false,
+      durationMs: 0,
+      before: { nodes: this.nodes.size, edges: this.edgeMap.size },
+      after: null,
+    };
+
+    const isProtected = (n) => {
+      if (n.archived) return true;
+      if (num(n.importance, 0) >= 0.9) return true;
+      if (n.layer === 'summary') return true;
+      if (n.kind === 'profile') return true;
+      const m = n.meta || {};
+      if (m.hindsightSynced || m.synced === true || m.experience || m.observation) return true;
+      return false;
+    };
+
+    // ① 断边：只删边，不删节点
+    for (const e of [...this.edgeMap.values()]) {
+      if (num(e.fireCount, 0) > 0) continue;
+      if (num(e.w, 1) >= edgeMinW) continue;
+      if (now - num(e.lastFired, now) < edgeIdle) continue;
+      result.edgesPruned++;
+      if (!dryRun) this._removeEdge(e);
+    }
+
+    // ② 垃圾归档：只归档短寒暄，正文（哪怕很短）只要不是寒暄就不动
+    const JUNK = /^(嗯+|恩+|哦+|好|好的|行|可以|谢谢|多谢|收到|明白|了解|知道了|ok|okay|thanks|thank you|在吗)[。！？.!?~～]*$/i;
+    for (const n of [...this.nodes.values()]) {
+      if (isProtected(n)) continue;
+      if (num(n.importance, 0) > junkMaxImp) continue;
+      if (now - num(n.lastAccessAt, num(n.ts, now)) < junkIdle) continue;
+      const txt = String(n.text || '').trim();
+      if (!txt || txt.length > 12 || !JUNK.test(txt)) continue;
+      result.junkArchived++;
+      if (dryRun) continue;
+      this._unindexNode(n);
+      n.archived = true;
+      n.archivedAt = now;
+      this._indexNode(n);
+      this._appendNode(n);
+    }
+
+    // ③ 物理压实：有改动才做
+    if (!dryRun && (result.edgesPruned > 0 || result.junkArchived > 0)) {
+      this._flushPending();
+      this._compactNodesNow = true;
+      this._maybeCompact();
+      this._compactNodesNow = false;
+      this._writeIndexSnapshot();
+      this._writeThinIndex();
+      result.compacted = true;
+    }
+
+    if (!dryRun) {
+      this._lastSleepAt = now;
+      this._indexDirty = true;
+      this._writeIndexSnapshot();
+    }
+    result.after = { nodes: this.nodes.size, edges: this.edgeMap.size };
+    result.durationMs = Date.now() - t0;
+    this._log(
+      'info',
+      `sleepCycle${dryRun ? ' (dryRun)' : ''}: edges-${result.edgesPruned} junk-${result.junkArchived} compacted=${result.compacted} ${result.durationMs}ms`
+    );
+    return result;
   }
 
   /**
@@ -2123,6 +2242,7 @@ class NebulaMemory {
         traceSeq: payload.traceSeq,
         lastConsolidateAt: payload.lastConsolidateAt,
         lastTickAt: payload.lastTickAt,
+      lastSleepAt: payload.lastSleepAt,
       };
     }
     const stale =
@@ -2337,6 +2457,7 @@ class NebulaMemory {
       recallTotal: payload.recallTotal,
       lastConsolidateAt: payload.lastConsolidateAt,
       lastTickAt: payload.lastTickAt,
+      lastSleepAt: payload.lastSleepAt,
     };
     // 薄索引是权威，无需因为 index.json 陈旧就重写 19MB 快照
     this._indexDirty = false;
@@ -2532,6 +2653,7 @@ class NebulaMemory {
       recallTotal: this._recallTotal,
       lastConsolidateAt: this._lastConsolidateAt,
       lastTickAt: this._lastTickAt,
+      lastSleepAt: this._lastSleepAt,
       nodes,
       edges,
     };
@@ -2836,6 +2958,7 @@ class NebulaMemory {
       recallTotal: this._recallTotal,
       lastConsolidateAt: this._lastConsolidateAt,
       lastTickAt: this._lastTickAt,
+      lastSleepAt: this._lastSleepAt,
       postings,
     };
     atomicWrite(this.fileIndex, JSON.stringify(payload));
@@ -2853,6 +2976,7 @@ class NebulaMemory {
       recallTotal: payload.recallTotal,
       lastConsolidateAt: payload.lastConsolidateAt,
       lastTickAt: payload.lastTickAt,
+      lastSleepAt: payload.lastSleepAt,
     };
   }
 
