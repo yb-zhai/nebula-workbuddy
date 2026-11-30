@@ -104,8 +104,11 @@ npm 的策略时间线：
 | **1.0.7** | **引擎跟进 PII 脱敏**（上游 2.2.0）：API Key / 账号密码 / 手机号 / 身份证写入前自动替换为占位符 | 引擎与 nebula-memory-mcp 1.2.4 一致 |
 | **1.0.8** | **引擎跟进薄索引一致性修复**（上游 2.2.1）：多进程共用目录时，旧视图进程不再写坏薄索引；同时 package.json 首次带上 homepage/bugs | 引擎与 nebula-memory-mcp 1.2.5 一致 |
 | **1.0.9** | **引擎跟进 2.3.0**：新增 `watchExternalWrites` 开关（多进程下不重启也能看到别人新写入）；并发写偏移与薄索引校验修复 | 引擎与 nebula-memory-mcp 1.2.6 一致 |
+| **1.0.10** | **引擎跟进 2.4.0（Sleep Cycle）**：低峰期纯规则保洁（断边 / 寒暄归档 / 物理压实，0 token）；`close()` 时低频自动调度 | 引擎与 nebula-memory-mcp 1.3.1 一致；WorkBuddy 侧不暴露开关 |
+| **1.0.11** | **引擎跟进 2.5.0（冲突裁决）**：新增 `conflict.cjs`，写入时识别「同主体、同谓词、极性相反」的旧陈述并标 `superseded`（只降权不删除） | 引擎与 nebula-memory-mcp 1.3.2 一致；召回默认过滤，`includeSuperseded` 未暴露 |
 
-**注意**：1.0.4 已在 npm 上占号，下次发版从 **1.0.5** 起。
+> **1.0.4 是误发占号版本**（排查 staged 窗口时重复发了一次，内容与 1.0.3 相同，`npm unpublish` 被 403），
+> 所以版本号从 1.0.3 直接跳到 1.0.5 续上，**不影响后续发版**。
 
 ## 五、发布前自检清单
 
@@ -137,13 +140,13 @@ npm 的策略时间线：
 ```powershell
 npm run check:versions:strict
 # 权威版本来源：
-#   package.json                 1.0.5
-#   mcp-server.mjs VERSION       1.0.5
-#   connector-meta.json version  1.0.5
-# ✅ 版本一致：1.0.5
+#   package.json                 1.0.11
+#   mcp-server.mjs VERSION       1.0.11
+#   connector-meta.json version  1.0.11
+# ✅ 版本一致：1.0.11
 ```
 
 > 脚本只认 `nebula-workbuddy-mcp@x.y.z` 这种「声明当前发布版」的写法，
 > **不会**误报 `NAMING.md` / `RELEASE.md` 里的历史发版记录。
 
-**下一步发版从 `1.0.5` 起**（`1.0.4` 是误发占号版本，见下节）。
+**提醒**：`1.0.4` 是误发占号版本（见上表），已从 `1.0.5` 续上，往后正常递增即可。

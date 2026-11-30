@@ -270,6 +270,66 @@ node handshake.mjs --query "测试"
 导致包是 1.0.3、握手自报却是 1.0.2。
 **改动分散在多个地方时，只能靠机器校验，不能靠记性。**
 
+## 八、更新记录
+
+本包自己只做 WorkBuddy 适配，**功能几乎全部来自引擎**。下表按上线顺序倒排，
+每行都是一次「引擎跟进」：
+
+```powershell
+npx -y nebula-workbuddy-mcp@latest   # 不带版本号时 npx 默认取 latest
+```
+
+记忆库**向后兼容，升级不需要重导历史**：`nodes.jsonl` 是唯一事实来源，薄索引版本不符或字节数
+对不上时会自动回落「全量解析重建」（`memory/store.cjs` 的 `init`），所以直接换包即可。
+
+| 版本 | 上线 | 跟进上游 | 更新 | 说明 |
+|---|---|---|---|---|
+| **1.0.11** | 11-30 | 2.5.0 / mcp 1.3.2 | **冲突裁决** | 同主体、同谓词、极性相反时（「喜欢 X」→「讨厌 X」），旧陈述标 `superseded` 并降权，召回默认只出新的；**只降权不删除** |
+| **1.0.10** | 11-30 | 2.4.0 / mcp 1.3.1 | **睡眠整理（Sleep Cycle）** | 低峰期纯规则保洁：裁断边、归档寒暄、物理压实，**0 token**；`close()` 时按需自动触发，高分节点与 Hindsight 同步过的豁免 |
+| **1.0.9** | 11-30 | 2.3.0 / mcp 1.2.6 | **外部写入监听 + 并发写修复** | 多客户端共库时不重启也能看到别人新写的记忆；同时修并发写偏移与薄索引校验 |
+| **1.0.8** | 11-30 | 2.2.1 / mcp 1.2.5 | **薄索引一致性修复** | 修「旧视图进程关闭时写坏薄索引」——症状是别人新写的记忆**重启后仍看不见** |
+| **1.0.7** | 11-29 | 2.2.0 / mcp 1.2.4 | **PII 脱敏** | API Key / 账号密码 / 手机号 / 身份证在算词频前替换为 `[REDACTED:type]`，倒排与薄索引都不留原文 |
+| **1.0.6** | 11-29 | 2.1.1 / mcp 1.2.3 | **画像相关性闸门** | 身份节点不再污染无关的个人化查询 |
+| **1.0.5** | 11-29 | 2.1.0 / mcp 1.2.2 | **薄索引** | 冷启动 2.4s → 0.8s，原文按字节偏移懒加载 |
+| 1.0.4 | 11-26 | 2.1.0 | 误发占号 | 与 1.0.3 内容完全相同，不指向 `latest`；`npm install` / `npx` 只认 `latest`，对使用者无影响 |
+| 1.0.3 | 11-26 | 2.0.4 | npm 门面更新 | 封面图、15 页评测链接、完整许可章节、官方市场门槛说明 |
+
+### 历史记忆要不要补 claim
+
+1.0.11 的冲突裁决依赖节点上的 `claim`（主体 / 谓词类 / 极性）。**1.0.11 之前写入的记忆没有这个字段**，
+所以旧记忆之间不会自动互相裁决；新写入的照常生效。
+
+要给历史库补 claim，用上游的一次性回填工具（工具在上游仓库，但可以指向本项目的库）：
+
+```powershell
+# 1. 先只看会改动多少条，绝不写盘（不加 --apply 就是 dry-run）
+node <agent-memory 路径>\scripts\backfill-claims.mjs "$env:USERPROFILE\.workbuddy\nebula-memory" --dry-run
+
+# 2. 报告看着合理再写回（幂等，重复跑只跳过已补的；写前自动做一次压缩）
+node <agent-memory 路径>\scripts\backfill-claims.mjs "$env:USERPROFILE\.workbuddy\nebula-memory" --apply
+```
+
+回填**只补判定用的元数据，不改原文字面**；不满意直接回滚记忆库目录即可。
+
+**两个引擎开关在本适配版怎么用**：
+
+| 开关 | 本适配版 | 说明 |
+|---|---|---|
+| `watchExternalWrites` | ✅ 用环境变量：`NEBULA_WATCH_EXTERNAL_WRITES=1` | 读的是 `mcp-server.mjs` 的 `ENGINE_OPTS`，在 `mcp.json` 的 `env` 里加；只对「多客户端 / 多进程共用同一份库」有意义，单进程内读写本来就是实时的 |
+| `includeSuperseded` | ❌ 未接线 | 引擎支持（`recall` 的 `options.includeSuperseded`），但本适配版没把它做成工具参数，所以召回永远按默认「只出新的」 |
+
+开关写在 `~/.workbuddy/mcp.json` 的这一条里（改完重启 WorkBuddy）：
+
+```json
+"nebula-memory": {
+  "command": "npx",
+  "args": ["-y", "nebula-workbuddy-mcp"],
+  "env": { "NEBULA_WATCH_EXTERNAL_WRITES": "1" }
+}
+```
+
+需要手动控制 `includeSuperseded` 或要图形化面板，用上游 DSH 插件版（同一引擎，能力更全）。
+
 ## 许可
 
 - 代码：MIT，见 [LICENSE](LICENSE)，`Copyright (c) 2026 yb-zhai`
