@@ -40,7 +40,7 @@ const require = createRequire(import.meta.url)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const { NebulaMemory } = require(path.join(__dirname, 'memory', 'store.cjs'))
 
-const VERSION = '1.0.11'
+const VERSION = '1.0.12'
 
 // 多进程/多 agent 共用同一目录时打开：每次 recall 前增量吸收别的进程追加的行。
 // 单进程内读写本来就是实时的，开不开都一样（只是多一次 stat）。
@@ -114,7 +114,7 @@ const TOOLS = [
   {
     name: 'recall',
     description:
-      '检索与当前任务相关的历史记忆（跨 WorkBuddy 会话）。**动手前先调一次**：用户提到「上次」「之前那个」「我的偏好」时尤其必须调，不要凭空假设。',
+      '检索与当前任务相关的历史记忆（跨 WorkBuddy 会话）。**动手前先调一次**：用户提到「上次」「之前那个」「我的偏好」时尤其必须调，不要凭空假设。strategy 可选 lex（纯词法）/ graph（词法×图）/ hybrid（默认四臂融合）；explain=true 时返回打分拆解与命中词。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -122,6 +122,24 @@ const TOOLS = [
         limit: { type: 'number', description: '最多返回条数，默认 6（上限 50）' },
         kind: { type: 'string', enum: ['episode', 'fact', 'note', 'profile'], description: '只检索某类记忆（可选）' },
         tag: { type: 'string', description: '只检索带此标签的记忆（如 workbuddy / profile）' },
+        strategy: { type: 'string', enum: ['lex', 'graph', 'hybrid'], description: '召回策略，默认 hybrid（四臂融合）' },
+        explain: { type: 'boolean', description: 'true = 返回打分拆解（parts）与命中词（matchedTerms），默认 false' },
+        namespace: NS_PROP,
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'explain_recall',
+    description:
+      '解释召回：返回 query 命中的记忆，以及每条为什么被召回——词法得分、时间衰减、重要性、图权重各自贡献多少，命中了哪些词。可选 id 只看某一条。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '要检索的内容' },
+        id: { type: 'string', description: '只看这一条记忆（可选）' },
+        limit: { type: 'number', description: '最多分析条数，默认 6' },
+        strategy: { type: 'string', enum: ['lex', 'graph', 'hybrid'], description: '按哪种策略解释，默认 hybrid' },
         namespace: NS_PROP,
       },
       required: ['query'],
@@ -217,13 +235,46 @@ async function callTool(name, args = {}, defaultMem) {
     case 'recall': {
       const query = String(args.query || '')
       const limit = clampLimit(args.limit, 6)
+      const strategy = normalizeStrategy(args.strategy)
+      const explain = args.explain === true
       const hits = await mem.recall(query, {
         limit,
+        strategy,
+        debug: explain,
         kinds: args.kind ? [args.kind] : undefined,
         tag: args.tag ? String(args.tag) : undefined,
       })
       if (!hits.length) return text('（记忆库里没有相关记忆）')
+      if (explain) {
+        const payload = hits.map((h) => ({
+          id: h.id,
+          kind: h.kind,
+          text: h.text,
+          score: h.score,
+          strategy: h.strategy,
+          parts: h.parts,
+          matchedTerms: h.matchedTerms,
+        }))
+        return text(JSON.stringify(payload))
+      }
       return text(hits.map((h, i) => `${i + 1}. [${h.kind}] ${h.text}（相关度 ${h.score}，${ageLabel(h.ts)}，id ${h.id}）`).join('\n'))
+    }
+
+    case 'explain_recall': {
+      const query = String(args.query || '')
+      const limit = clampLimit(args.limit, 6)
+      const strategy = normalizeStrategy(args.strategy)
+      let hits = await mem.recall(query, { limit, strategy, debug: true })
+      if (args.id) hits = hits.filter((h) => h.id === String(args.id))
+      if (!hits.length) return text('（没有命中：query 与记忆无共同词，或候选都因 dormant/archived/冲突未召回）')
+      const note = strategy === 'lex'
+        ? '（lex：仅词法参与打分）'
+        : strategy === 'graph'
+          ? '（graph：词法 × 图权重，衰减/重要性不参与）'
+          : '（hybrid：四臂融合）'
+      const lines = [`查询 "${query}" strategy=${strategy}${note}，命中 ${hits.length} 条：`, '']
+      hits.forEach((h, i) => { lines.push(explainLine(h, i), '') })
+      return text(lines.join('\n').trimEnd())
     }
 
     case 'recall_context': {
@@ -281,6 +332,25 @@ async function callTool(name, args = {}, defaultMem) {
     default:
       throw new Error(`unknown tool: ${name}`)
   }
+}
+
+function normalizeStrategy(v) {
+  if (v == null) return 'hybrid'
+  const s = String(v).toLowerCase()
+  if (!['lex', 'graph', 'hybrid'].includes(s)) {
+    throw new Error(`invalid strategy: ${v}（支持 lex | graph | hybrid）`)
+  }
+  return s
+}
+
+function explainLine(h, i) {
+  const p = h.parts || {}
+  const terms = (h.matchedTerms || []).map((t) => `${t.term}(${t.weight})`).join(', ')
+  return [
+    `${i + 1}. [${h.kind}] ${h.text} (score ${h.score})`,
+    `   词法 ${p.lexical} × 衰减 ${p.decay} × 重要性 ${p.importance} × 图 ${p.graph}`,
+    `   命中词: ${terms || '(无)'}`,
+  ].join('\n')
 }
 
 function text(body) {

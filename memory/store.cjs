@@ -1418,6 +1418,11 @@ class NebulaMemory {
 
     const now = Date.now();
     const w = this.weights;
+    // 召回策略：hybrid（默认，四臂融合）/ lex（纯词法）/ graph（词法 × 图权重加强）
+    const strategy = options.strategy || 'hybrid';
+    if (!['lex', 'graph', 'hybrid'].includes(strategy)) {
+      throw new Error(`invalid strategy: ${strategy}（支持 lex | graph | hybrid）`);
+    }
     const halfLife = Math.max(0.5, num(this.opts.halfLifeDays, 30));
     const scored = [];
 
@@ -1441,7 +1446,14 @@ class NebulaMemory {
       const graphFactor = 1 + w.graph * Math.min(this.opts.graphBonusCap, this._neighborWeight(id, cand) * this.opts.graphBonusScale);
       const dormantFactor = node.dormant ? this.opts.dormantPenalty : 1;
       const lexicalPart = w.tfidf === 1 ? lexical : Math.pow(lexical, w.tfidf);
-      const score = lexicalPart * decay * impFactor * graphFactor * dormantFactor;
+      // 三种策略共用同一候选集，只在打分公式上分叉：
+      //   lex    → 纯词法（精确匹配时最稳，不受陈旧度/图影响）
+      //   graph  → 词法 × 图权重（同一次召回里共同激活过的邻居加分）
+      //   hybrid → 四臂默认公式（词法 × 衰减 × 重要性 × 图 × dormant）
+      let score;
+      if (strategy === 'lex') score = lexicalPart;
+      else if (strategy === 'graph') score = lexicalPart * graphFactor;
+      else score = lexicalPart * decay * impFactor * graphFactor * dormantFactor;
       if (!(score >= minScore)) continue;
 
       /** @type {any} */
@@ -1466,6 +1478,16 @@ class NebulaMemory {
           importance: round(impFactor, 4),
           graph: round(graphFactor, 4),
         };
+        // 命中词：节点里实际出现过的 query token，按 query 权重排序（给 explain_recall 用）
+        const matched = [];
+        for (const [token, tw] of qv.w) {
+          if (node._tf && typeof node._tf.has === 'function' && node._tf.has(token)) {
+            matched.push({ term: token, weight: round(tw, 4) });
+          }
+        }
+        matched.sort((a, b) => b.weight - a.weight);
+        hit.matchedTerms = matched.slice(0, 8);
+        hit.strategy = strategy;
       }
       scored.push(hit);
     }

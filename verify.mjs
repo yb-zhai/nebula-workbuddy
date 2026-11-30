@@ -77,8 +77,8 @@ try {
   // 2) 工具清单
   const list = await call('tools/list', {})
   const names = (list.result?.tools || []).map((t) => t.name)
-  check('tools/list 含 8 个工具', names.length === 8, names.join(','))
-  for (const need of ['remember', 'recall', 'recall_context', 'stats', 'forget', 'compact', 'import_workbuddy', 'workbuddy_info']) {
+  check('tools/list 含 9 个工具', names.length === 9, names.join(','))
+  for (const need of ['remember', 'recall', 'explain_recall', 'recall_context', 'stats', 'forget', 'compact', 'import_workbuddy', 'workbuddy_info']) {
     check(`工具存在: ${need}`, names.includes(need))
   }
 
