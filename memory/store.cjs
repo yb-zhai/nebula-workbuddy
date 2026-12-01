@@ -3054,6 +3054,9 @@ class NebulaMemory {
     /** 注意：用 null 原型，避免 token 恰好叫 "__proto__" 时改坏对象 */
     const postings = Object.create(null);
     for (const [token, ids] of this.postings) {
+      // py:/pyi: 只服务本机召回，权威索引是 index.thin.json；
+      // 历史格式 index.json 不写它们，避免把 2.4 万节点的快照从 19MB 撑到 54MB。
+      if (token.startsWith('py:') || token.startsWith('pyi:')) continue;
       if (ids.size) postings[token] = Array.from(ids);
     }
     const payload = {

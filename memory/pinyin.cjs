@@ -134,28 +134,48 @@ function fuzzyVariants(word, { max = 40 } = {}) {
 function indexTokens(text, { maxWindow = 4, maxTokens = 96 } = {}) {
   const out = new Map()
   if (typeof text !== 'string' || !text) return out
+
+  // 先按非汉字切成若干「连续汉字 run」，再对每个 run 生成长窗口优先的 token 列表。
+  // 最后按 run 轮转取 token（round-robin），保证长文本尾部的词不会因为前面的
+  // 大段文字把预算吃光——这是按节点顺序截断最容易踩的坑。
+  const runs = []
   let run = []
-  const flush = () => {
-    if (run.length === 0) return
-    const syls = run
-    const inits = syls.map(initialOf)
-    for (let n = 2; n <= Math.min(maxWindow, syls.length); n += 1) {
-      for (let i = 0; i + n <= syls.length; i += 1) {
-        const py = 'py:' + syls.slice(i, i + n).join('')
-        const pyi = 'pyi:' + inits.slice(i, i + n).join('')
-        out.set(py, (out.get(py) || 0) + 1)
-        out.set(pyi, (out.get(pyi) || 0) + 1)
-        if (out.size >= maxTokens) return
-      }
-    }
-    run = []
-  }
   for (const ch of text) {
     const syl = HANZI[ch]
-    if (syl) { run.push(String(syl).toLowerCase()) } else { flush() }
-    if (out.size >= maxTokens) break
+    if (syl) {
+      run.push(String(syl).toLowerCase())
+    } else if (run.length) {
+      runs.push(run)
+      run = []
+    }
   }
-  flush()
+  if (run.length) runs.push(run)
+
+  const lists = runs.map((syls) => {
+    const inits = syls.map(initialOf)
+    const list = []
+    // 词级 2~3 音节最常用：先 3，再 2，最后 4（长词），截断时优先保住查得到词。
+    const lengths = [3, 2, 4].filter((n) => n >= 2 && n <= maxWindow && n <= syls.length)
+    for (const n of lengths) {
+      for (let i = 0; i + n <= syls.length; i += 1) {
+        list.push('py:' + syls.slice(i, i + n).join(''))
+        list.push('pyi:' + inits.slice(i, i + n).join(''))
+      }
+    }
+    return list
+  })
+
+  let added = 0
+  const maxLen = lists.reduce((m, l) => Math.max(m, l.length), 0)
+  outer: for (let i = 0; i < maxLen; i += 1) {
+    for (const list of lists) {
+      if (i >= list.length) continue
+      const token = list[i]
+      out.set(token, (out.get(token) || 0) + 1)
+      added += 1
+      if (added >= maxTokens) break outer
+    }
+  }
   return out
 }
 
