@@ -44,6 +44,7 @@ const profileRecall = require('./profile-recall.cjs');
 const typoCorrect = require('./typo-fix.cjs');
 const pii = require('./pii.cjs');
 const conflict = require('./conflict.cjs');
+const pinyin = require('./pinyin.cjs');
 
 const { LAYER, EDGE_KIND, SUMMARY_KIND } = dynamics;
 
@@ -111,6 +112,10 @@ const DEFAULTS = {
   compactionRatio: 2.5, // jsonl 行数 > 存活数×该比例 时在 close 时压缩
   minScore: 0.01, // recall 最低分（过滤纯噪音命中）
   sanitizeContent: true, // 写入时清洗正文（剔除思考标签、丢弃纯 JSON 工具输出）；关掉则原样存储
+  // 本地拼音检索：写入时为连续汉字生成 py:/pyi: 滑动窗口 token；纯拼音查询会自动命中。
+  // pinyinIndex 控制是否建拼音索引，fuzzyPinyin 控制查询侧模糊音扩展。
+  pinyinIndex: false, // 开启后为中文记忆建 py:/pyi: 拼音窗口（薄索引约 +1.5KB/节点，冷启动变慢）
+  fuzzyPinyin: true,
 
   // —— v2 记忆星云：召回片段 / trace / 动力学 ——
   recallTopK: 8, // recallFragments 默认返回片段数
@@ -2375,6 +2380,11 @@ class NebulaMemory {
       this._log('info', `index.thin.json 版本不符（app=${payload.app} thin=${payload.thinVersion} idx=${payload.indexVersion}），全量重建`);
       return null;
     }
+    // 拼音索引是可选能力：开启后旧的薄索引里没有 py:/pyi: token，必须重建一次。
+    if (this.opts.pinyinIndex !== false && payload.pinyin !== true) {
+      this._log('info', 'index.thin.json 缺少拼音 token（pinyinIndex 已开启），全量重建');
+      return null;
+    }
     // 位点校验：jsonl 字节数与记录一致才可信。
     // 进程被强杀时不会走 close()，追加的节点没进薄索引 → 大小对不上 → 重建。
     const sizeOf = (f) => {
@@ -2714,6 +2724,7 @@ class NebulaMemory {
       app: APP,
       indexVersion: INDEX_VERSION,
       thinVersion: THIN_VERSION,
+      pinyin: this.opts.pinyinIndex !== false,
       builtAt: new Date().toISOString(),
       dir: this.dir,
       // 用本实例已知边界，而不是 fs.statSync：文件可能被别的进程追加过，
@@ -2741,11 +2752,19 @@ class NebulaMemory {
   // 内部：索引
   // -------------------------------------------------------------------------
 
-  /** 节点 token 频次：正文 + 标签（标签也算一次，便于按主题召回） */
+  /** 节点 token 频次：正文 + 标签 + 拼音窗口（py:/pyi:） */
   _tfFor(node) {
     const freq = tx.termFreq(node.text);
     for (const tag of node.tags || []) {
       for (const t of tx.tokenize(tag)) freq.set(t, (freq.get(t) || 0) + 1);
+    }
+    if (this.opts.pinyinIndex !== false) {
+      for (const [t, c] of pinyin.indexTokens(node.text, {
+        maxWindow: num(this.opts.pinyinMaxWindow, 4),
+        maxTokens: num(this.opts.pinyinMaxTokens, 96),
+      })) {
+        freq.set(t, (freq.get(t) || 0) + c);
+      }
     }
     return freq;
   }
@@ -3143,13 +3162,34 @@ class NebulaMemory {
   _queryVector(query) {
     const freq = tx.termFreq(query);
     const w = new Map();
-    let sum = 0;
     for (const [token, tf] of freq) {
       const weight = (1 + Math.log(tf)) * this._idf(token);
       if (!(weight > 0)) continue;
       w.set(token, weight);
-      sum += weight * weight;
     }
+    // 纯拼音查询扩展：py: 全拼窗口 / pyi: 声母窗口，再加模糊音变体。
+    // 只在 latin token 上触发，中文查询完全不受影响；变体只加索引里真实存在的 token。
+    if (this.opts.fuzzyPinyin !== false) {
+      const add = (tok, factor) => {
+        if (!this.postings.has(tok)) return;
+        const weight = this._idf(tok) * factor;
+        if (!(weight > 0)) return;
+        if (weight > (w.get(tok) || 0)) w.set(tok, weight);
+      };
+      for (const token of freq.keys()) {
+        if (!pinyin.isLatinWord(token)) continue;
+        const base = token.toLowerCase();
+        add(`py:${base}`, 1);
+        if (base.length <= 10) add(`pyi:${base}`, 0.9);
+        for (const variant of pinyin.fuzzyVariants(base)) {
+          if (variant === base) continue;
+          add(`py:${variant}`, 0.7);
+          if (variant.length <= 10) add(`pyi:${variant}`, 0.55);
+        }
+      }
+    }
+    let sum = 0;
+    for (const weight of w.values()) sum += weight * weight;
     return { w, norm: Math.sqrt(sum), tokens: Array.from(freq.keys()) };
   }
 
