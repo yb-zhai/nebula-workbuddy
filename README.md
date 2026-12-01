@@ -289,7 +289,7 @@ npx -y nebula-workbuddy-mcp@latest   # 不带版本号时 npx 默认取 latest
 
 | 版本 | 上线 | 跟进上游 | 更新 | 说明 |
 |---|---|---|---|---|
-| **1.1.1** | 12-01 | 2.8.1 / mcp 1.4.1 | **拼音索引瘦身** | `index.json` 不再写 py token（省约 35MB）；长文本按连续汉字段公平分配预算；已发布 npm |
+| **1.1.1** | 12-01 | 2.8.1 / mcp 1.4.1 | **拼音索引瘦身** | `index.json` 不再写 py token（省约 35MB）；长文本按连续汉字段公平分配预算；已发布 npm 与 [GitHub Release](https://github.com/yb-zhai/nebula-workbuddy/releases/tag/v1.1.1) |
 | **1.1.0** | 12-01 | 2.8.0 / mcp 1.4.0 | **本地拼音检索（可选）** | `pinyinIndex` 开启后中文记忆可按全拼/声母/模糊音命中；内置 6763 字音节表，零运行时依赖 |
 | **1.0.13** | 12-01 | 2.7.1 / mcp 1.3.4 | **蒸馏压测修复** | 高频词场景写入从 O(N²) 回到线性；多进程并发时 `index.json` 快照 rename 失败不再中断 `remember` |
 | **1.0.12** | 12-01 | 2.7.0 / mcp 1.3.3 | **可解释召回** | `recall` 增加 `strategy`（lex 纯词法 / graph 词法×图 / hybrid 默认）与 `explain` 开关；新增 `explain_recall` 返回每条的打分拆解与命中词 |
