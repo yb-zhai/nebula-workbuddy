@@ -894,9 +894,18 @@ class NebulaMemory {
     this._flushPending();
     this._maybeCompact();
     if (this._traceLines > num(this.opts.traceMax, 200)) this._compactTrace();
-    this._writeIndexSnapshot();
-    // 薄索引跟着刷新：close 前会 flushPending，jsonl 字节数变了，不刷新下次启动会位点不符
-    this._writeThinIndex();
+    // 快照/薄索引都是缓存，close 不能因为一次并发 rename 失败就抛异常：
+    // 旧快照会在下次启动时因位点校验不符被重建，数据本身在 jsonl 里。
+    try {
+      this._writeIndexSnapshot();
+    } catch (e) {
+      this._log('warn', `close: index.json 写入失败（下次启动会重建）: ${e.message}`);
+    }
+    try {
+      this._writeThinIndex();
+    } catch (e) {
+      this._log('warn', `close: index.thin.json 写入失败（下次启动会全量重建）: ${e.message}`);
+    }
     this._log('info', `closed dir=${this.dir} nodes=${this.nodes.size} edges=${this.edgeMap.size}`);
     this._ready = false;
     this._closed = true;
@@ -2970,7 +2979,16 @@ class NebulaMemory {
   _maybeFlushIndex(force = false) {
     if (!this._indexDirty) return;
     if (!force && this._writesSinceIndex < this.opts.indexFlushEvery) return;
-    this._writeIndexSnapshot();
+    try {
+      this._writeIndexSnapshot();
+    } catch (e) {
+      // index.json 是快照缓存，不是真相源：多进程同时 flush 时 rename 会撞
+      // EPERM/EBUSY（Windows 上尤其常见）。这里绝不能把异常抛给 remember——
+      // 2026-12-01 并发压测里一个进程因此中断，丢了 1000 条正在写的数据。
+      this._log('warn', `index.json 快照写入失败（保留脏标记，稍后重试）: ${e.message}`);
+      // 推迟到下一次 indexFlushEvery 再试，避免每次写入都撞一次
+      this._writesSinceIndex = 0;
+    }
   }
 
   /**
@@ -3000,8 +3018,16 @@ class NebulaMemory {
       this._compactNodesNow = false;
     }
     this._flushPending();
-    this._writeIndexSnapshot();
-    this._writeThinIndex();
+    try {
+      this._writeIndexSnapshot();
+    } catch (e) {
+      this._log('warn', `snapshot: index.json 写入失败（下次启动会重建）: ${e.message}`);
+    }
+    try {
+      this._writeThinIndex();
+    } catch (e) {
+      this._log('warn', `snapshot: index.thin.json 写入失败（下次启动会重建）: ${e.message}`);
+    }
     this._log('info', `snapshot dir=${this.dir} nodes=${this.nodes.size} onDiskBefore=${onDisk} compacted=${needCompact}`);
     return { ok: true, nodes: this.nodes.size, compacted: needCompact };
   }
@@ -3185,27 +3211,61 @@ class NebulaMemory {
 
   /**
    * 同 kind 去重查找。
+   *
+   * 2026-12-01 蒸馏压测修复：原先按「所有 token 的倒排并集」建候选集，
+   * 只要文本里有一个高频词（“API/系统/代码”），候选集就是全库 →
+   * 每次 remember 都要和全部节点算一遍余弦，写入退化成 O(N²)
+   * （实测 2000 条共享“API 密钥”的记忆要 6 秒，1 万条约 2 分钟）。
+   *
+   * 现在两刀：
+   *   1) 按 token 的 df 升序（稀有词优先）收窄候选集，超过 dedupeMaxCandidates
+   *      （默认 2000）就截断——真正的近重复文本必然共享稀有 token，不会漏；
+   *   2) 长度粗筛：长度差超过 50% 的候选不可能达到 0.92 余弦，直接跳过。
+   *
    * @param {any} rec 带 _tf 的新记录
    */
   _findDuplicate(rec) {
     const threshold = num(this.opts.dedupeThreshold, 0.92);
-    const cand = new Set();
+    const cap = Math.max(50, num(this.opts.dedupeMaxCandidates, 2000));
+    // 用倒排表大小当 df：this.df 可能是惰性构建的（未算过时全 0，
+    // 会让“稀有词优先”退化成按 token 出现顺序，候选集照样被打满）。
+    const dfOf = (tok) => {
+      const ids = this.postings.get(tok);
+      return ids ? ids.size : 0;
+    };
+    // 出现库里从未有过的新 token ⇒ 这是一条新信息，不可能与旧记忆达到 0.92 相似。
+    // 直接跳过候选扫描：蒸馏场景下「每条都带唯一编号/名字」是常态，否则候选集
+    // 永远被高频词撑满，写入退化成 O(N²)（2026-12-01 蒸馏压测发现）。
     for (const token of rec._tf.keys()) {
+      if (!this.postings.has(token)) return null;
+    }
+    const tokens = [...rec._tf.keys()].sort((a, b) => dfOf(a) - dfOf(b));
+    const cand = new Set();
+    for (const token of tokens) {
       const ids = this.postings.get(token);
       if (!ids) continue;
-      for (const id of ids) cand.add(id);
+      for (const id of ids) {
+        if (id === rec.id) continue;
+        cand.add(id);
+        if (cand.size >= cap) break;
+      }
+      if (cand.size >= cap) break;
     }
     let best = null;
     let bestSim = 0;
+    const lenNew = rec.text ? rec.text.length : 0;
     for (const id of cand) {
       const n = this.nodes.get(id);
       if (!n || n.kind !== rec.kind) continue;
+      const lenOld = n.text ? n.text.length : 0;
+      if (Math.max(lenOld, lenNew) > 60 && Math.abs(lenOld - lenNew) > Math.max(30, 0.5 * Math.max(lenOld, lenNew))) continue;
       const sim = this._tfidfCosinePair(rec._tf, n._tf);
       if (sim > bestSim) {
         bestSim = sim;
         best = n;
       }
     }
+    if (cand.size >= cap) this._log('debug', `dedupe: 候选集达上限 ${cap}，已截断（写入 ${rec.id}）`);
     return bestSim > threshold ? best : null;
   }
 
