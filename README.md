@@ -215,7 +215,7 @@ node mcp-server.mjs info
 - WorkBuddy 运行中导入是安全的：它只读 transcript 和 sqlite（readOnly），写入的是自己的记忆库。
 - 本版是**独立包**，引擎在 `memory/` 有副本。引擎改动请在 `nebula-memory-mcp` 那条线上做，
   然后 `node scripts/sync-engine.mjs` 同步过来（`--check` 只比对不写）。
-- 源码版本 `nebula-workbuddy-mcp@1.0.12`；**npm 线上最新仍是 1.0.11**，本次只跟进引擎、未发布（publish 关闭）。
+- 源码版本 `nebula-workbuddy-mcp@1.0.13`；**npm 线上最新仍是 1.0.11**，本次只跟进引擎、未发布（publish 关闭）。
   注意别和 npm 上的 `agent-memory`（他人占用的空壳包）、`agent-memory-mcp`（他人的同名项目）混淆。
   发版流程与已知坑见 [RELEASE.md](RELEASE.md)（staged 窗口会临时 404、2FA-bypass token 2027-01 停用）。
 
@@ -259,6 +259,7 @@ node handshake.mjs --query "测试"
 
 | 上游 `agent-memory` | `nebula-memory-mcp` | 本项目 | 关系 |
 |---|---|---|---|
+| **2.7.1**（+ 蒸馏压测修复） | **1.3.4**（已跟进） | **1.0.13**（已跟进） | 引擎与上游 2.7.1 完全一致 |
 | **2.7.0**（+ 可解释召回） | **1.3.3**（已跟进） | **1.0.12**（已跟进） | 引擎与上游 2.7.0 完全一致 |
 | **2.5.0**（+ 冲突裁决） | **1.3.2**（已跟进） | **1.0.11**（已跟进） | 引擎与上游 2.5.0 完全一致 |
 
@@ -286,6 +287,7 @@ npx -y nebula-workbuddy-mcp@latest   # 不带版本号时 npx 默认取 latest
 
 | 版本 | 上线 | 跟进上游 | 更新 | 说明 |
 |---|---|---|---|---|
+| **1.0.13** | 12-01 | 2.7.1 / mcp 1.3.4 | **蒸馏压测修复** | 高频词场景写入从 O(N²) 回到线性；多进程并发时 `index.json` 快照 rename 失败不再中断 `remember` |
 | **1.0.12** | 12-01 | 2.7.0 / mcp 1.3.3 | **可解释召回** | `recall` 增加 `strategy`（lex 纯词法 / graph 词法×图 / hybrid 默认）与 `explain` 开关；新增 `explain_recall` 返回每条的打分拆解与命中词 |
 | **1.0.11** | 11-30 | 2.5.0 / mcp 1.3.2 | **冲突裁决** | 同主体、同谓词、极性相反时（「喜欢 X」→「讨厌 X」），旧陈述标 `superseded` 并降权，召回默认只出新的；**只降权不删除** |
 | **1.0.10** | 11-30 | 2.4.0 / mcp 1.3.1 | **睡眠整理（Sleep Cycle）** | 低峰期纯规则保洁：裁断边、归档寒暄、物理压实，**0 token**；`close()` 时按需自动触发，高分节点与 Hindsight 同步过的豁免 |
