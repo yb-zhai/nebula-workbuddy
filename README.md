@@ -215,7 +215,7 @@ node mcp-server.mjs info
 - WorkBuddy 运行中导入是安全的：它只读 transcript 和 sqlite（readOnly），写入的是自己的记忆库。
 - 本版是**独立包**，引擎在 `memory/` 有副本。引擎改动请在 `nebula-memory-mcp` 那条线上做，
   然后 `node scripts/sync-engine.mjs` 同步过来（`--check` 只比对不写）。
-- 源码版本 `nebula-workbuddy-mcp@1.1.2`，**待发布**（本次同步上游 2.10.0 FSRS 引擎；上一版 latest = 1.1.1）。
+- 源码版本 `nebula-workbuddy-mcp@1.1.2`，**已发布到 npm**（本次同步上游 2.10.0 FSRS 引擎；上一版 latest = 1.1.1）。
   注意别和 npm 上的 `agent-memory`（他人占用的空壳包）、`agent-memory-mcp`（他人的同名项目）混淆。
   发版流程与已知坑见 [RELEASE.md](RELEASE.md)（staged 窗口会临时 404、2FA-bypass token 2027-01 停用）。
 
@@ -259,7 +259,7 @@ node handshake.mjs --query "测试"
 
 | 上游 `agent-memory` | `nebula-memory-mcp` | 本项目 | 关系 |
 |---|---|---|---|
-| **2.11.5**（引擎跟进 2.10.0 FSRS） | **1.4.6**（待发布） | **1.1.2**（待发布） | ✅ 已移植 FSRS 保留度重排，引擎与上游 2.10.0 口径一致（排序有变化） |
+| **2.11.5**（引擎跟进 2.10.0 FSRS） | **1.4.6**（已发布） | **1.1.2**（已发布） | ✅ 已移植 FSRS 保留度重排，引擎与上游 2.10.0 口径一致（排序有变化） |
 | **2.11.5**（上游最新，2026-12-10） | **1.4.5**（已发布，引擎仍 2.8.1） | **1.1.1**（已发布） | ⚠️ 上游已到 2.11.5，下游引擎停在 **2.8.1**，**尚未跟进** |
 | **2.8.1**（+ 拼音索引瘦身） | **1.4.1**（发布时）→ **1.4.5**（仅 README 变更） | **1.1.1**（已发布） | 引擎与上游 2.8.1 完全一致；`1.4.2–1.4.5` 未改 `memory/` |
 | **2.8.0**（+ 本地拼音检索） | **1.4.0**（已跟进） | **1.1.0**（已跟进） | 引擎与上游 2.8.0 完全一致 |
@@ -291,7 +291,7 @@ npx -y nebula-workbuddy-mcp@latest   # 不带版本号时 npx 默认取 latest
 
 | 版本 | 上线 | 跟进上游 | 更新 | 说明 |
 |---|---|---|---|---|
-| **1.1.2** | 待发布 | 2.10.0 / mcp 1.4.6 | **FSRS 保留度重排** | 从上游移植 `dynamics/recall/store.cjs`：R=exp(-Δt/S)，旧节点回落 `halfLifeDays`；`check-act-retention` 15/15 通过。**召回排序口径变更**，首次召回结果可能与旧版不同 |
+| **1.1.2** | 12-12 | 2.10.0 / mcp 1.4.6 | **FSRS 保留度重排** | 从上游移植 `dynamics/recall/store.cjs`：R=exp(-Δt/S)，旧节点回落 `halfLifeDays`；`check-act-retention` 15/15 通过。**召回排序口径变更**，首次召回结果可能与旧版不同 |
 | **1.1.1** | 12-01 | 2.8.1 / mcp 1.4.1（现 1.4.5，引擎不变） | **拼音索引瘦身** | `index.json` 不再写 py token（省约 35MB）；长文本按连续汉字段公平分配预算；已发布 npm 与 [GitHub Release](https://github.com/yb-zhai/nebula-workbuddy/releases/tag/v1.1.1) |
 | **1.1.0** | 12-01 | 2.8.0 / mcp 1.4.0 | **本地拼音检索（可选）** | `pinyinIndex` 开启后中文记忆可按全拼/声母/模糊音命中；内置 6763 字音节表，零运行时依赖；[GitHub Release](https://github.com/yb-zhai/nebula-workbuddy/releases/tag/v1.1.0) |
 | **1.0.13** | 12-01 | 2.7.1 / mcp 1.3.4 | **蒸馏压测修复** | 高频词场景写入从 O(N²) 回到线性；多进程并发时 `index.json` 快照 rename 失败不再中断 `remember` |
