@@ -278,7 +278,7 @@ function runRecall(mem, query, options = {}) {
   const actPool = [];
   for (const node of mem.nodes.values()) {
     if (!eligible(node, opts)) continue;
-    const act = num(node.importance, 0.5) * dyn.retention(node, now);
+    const act = num(node.importance, 0.5) * dyn.retention(node, now, num(mem.opts.halfLifeDays, 30));
     if (act > 0) actPool.push({ id: node.id, act });
   }
   actPool.sort((a, b) => b.act - a.act || a.id.localeCompare(b.id));
@@ -347,7 +347,7 @@ function runRecall(mem, query, options = {}) {
   for (const e of entries) {
     e.lexNorm = maxLex > 0 ? clamp01(e.lex / maxLex) : 0;
     e.actNorm = maxAct > 0 ? clamp01(e.actRaw / maxAct) : 0;
-    e.recency = dyn.retention(e.node, now);
+    e.recency = dyn.retention(e.node, now, num(mem.opts.halfLifeDays, 30));
     e.base =
       RECALL_WEIGHTS.lexical * e.lexNorm +
       RECALL_WEIGHTS.activation * e.actNorm +

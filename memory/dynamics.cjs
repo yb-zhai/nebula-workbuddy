@@ -90,8 +90,8 @@ function trimPunct(s) {
 // ---------------------------------------------------------------------------
 
 /** stability 默认 1 天；下限 0.05 天，上限 10 年，避免除零与无限增长 */
-function stabilityOf(node) {
-  return clamp(num(node && node.stability, 1), 0.05, 3650);
+function stabilityOf(node, fallback = 1) {
+  return clamp(num(node && node.stability, fallback), 0.05, 3650);
 }
 
 /** 最近一次访问时间（没有就用创建时间） */
@@ -107,9 +107,9 @@ function ageDays(node, now = Date.now()) {
  *  importance 满值（≥1.0）视为「置顶/永久事实」（如用户 API 密钥、称呼偏好），
  *  不受时间衰减影响，永远可提取 —— 这是「置顶记忆不遗忘」的语义入口：
  *  抽取层/写入方把关键事实的 importance 设为 1.0 即自动永固，无需额外字段。 */
-function retention(node, now = Date.now()) {
+function retention(node, now = Date.now(), fallbackStability = 1) {
   if (node && clamp01(num(node.importance, 0)) >= 1) return 1;
-  return clamp01(Math.exp(-ageDays(node, now) / stabilityOf(node)));
+  return clamp01(Math.exp(-ageDays(node, now) / stabilityOf(node, fallbackStability)));
 }
 
 /**
@@ -145,8 +145,8 @@ function isValidEdgeKind(kind) {
 function touchNode(mem, node, opts = {}) {
   if (!node) return { retention: 0, stability: 1 };
   const now = num(opts.now, Date.now());
-  const r = retention(node, now);
-  const s = stabilityOf(node);
+  const r = retention(node, now, num(mem && mem.opts && mem.opts.halfLifeDays, 30));
+  const s = stabilityOf(node, num(mem && mem.opts && mem.opts.halfLifeDays, 30));
   node.stability = round(clamp(s * (1 + 1.5 * (1 - r)), 0.05, 3650), 4);
   node.lastAccessAt = now;
   node.access = num(node.access, 0) + 1;

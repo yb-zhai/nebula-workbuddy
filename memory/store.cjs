@@ -1454,8 +1454,10 @@ class NebulaMemory {
       if (lexical <= 0) continue;
 
       const ageDays = Math.max(0, (now - num(node.lastAccessAt, node.ts)) / DAY_MS);
-      // importance 满值（≥1.0）= 置顶/永久事实，decay 恒为 1，不受时间衰减（与 dynamics.retention 同口径）
-      const decay = clamp01(node.importance) >= 1 ? 1 : Math.exp((-w.decay * ageDays) / halfLife);
+      // FSRS：R = exp(-Δt/S)，S 缺失时回落到 halfLifeDays（兼容旧库）。
+      // importance 满值（≥1.0）= 置顶/永久事实，retention 恒为 1。
+      const retention = dynamics.retention(node, now, halfLife);
+      const decay = w.decay === 1 ? retention : Math.pow(retention, w.decay);
       const impFactor = 0.5 + w.importance * clamp01(node.importance);
       const graphFactor = 1 + w.graph * Math.min(this.opts.graphBonusCap, this._neighborWeight(id, cand) * this.opts.graphBonusScale);
       const dormantFactor = node.dormant ? this.opts.dormantPenalty : 1;
@@ -2292,7 +2294,7 @@ class NebulaMemory {
       createdAt: Number.isFinite(raw.createdAt) ? Number(raw.createdAt) : ts,
       // v2 分层 / 动力学状态（旧数据缺字段时按 kind 推断，平滑升级）
       layer: dynamics.layerOf(kind, raw.layer),
-      stability: clamp(num(raw.stability, 1), 0.05, 3650),
+      stability: clamp(num(raw.stability, this._defaultStability()), 0.05, 3650),
       archived: !!raw.archived,
       archivedAt: Number.isFinite(raw.archivedAt) ? Number(raw.archivedAt) : 0,
       act: clamp01(num(raw.act, 0)),
@@ -2300,6 +2302,10 @@ class NebulaMemory {
       deleted: false,
       _tf: null,
     };
+  }
+
+  _defaultStability() {
+    return clamp(num(this.opts && this.opts.halfLifeDays, 30), 0.05, 3650);
   }
 
   _loadIndexSnapshotMeta() {
@@ -2474,7 +2480,7 @@ class NebulaMemory {
         dormant: !!rec[9],
         createdAt: num(rec[10], 0),
         layer: dynamics.layerOf(kind, rec[11]),
-        stability: clamp(num(rec[12], 1), 0.05, 3650),
+        stability: clamp(num(rec[12], this._defaultStability()), 0.05, 3650),
         archived: !!rec[13],
         archivedAt: num(rec[14], 0),
         act: clamp01(num(rec[15], 0)),
