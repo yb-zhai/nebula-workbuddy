@@ -2120,8 +2120,11 @@ class NebulaMemory {
       if (due) consolidated = await this.consolidate();
       this._lastTickAt = now;
       this._flushPending();
-      this._maybeFlushIndex(true);
-      this._writeIndexSnapshot();
+      // index.json 只是缓存，不是数据真相源：仅在索引确实变脏时才落盘。
+      // 旧代码这里无条件 _writeIndexSnapshot()，每 1.5 秒重写一次 20MB 快照
+      // （导入 2.3 万条后实测同步阻塞 0.7~1.1 秒），空闲时也会把 /ping 拖超时，
+      // 工具因此报「记忆服务未就绪」。
+      if (this._indexDirty) this._maybeFlushIndex(true);
     }
 
     return {
