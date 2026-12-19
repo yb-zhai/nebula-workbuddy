@@ -54,11 +54,23 @@ const PARAMS = Object.freeze({
 const { num, clamp, clamp01, round, layerOf } = dyn;
 
 /**
+ * scope 可见性：shared（含老节点缺省）对所有人可见；
+ * private 仅在查询方 agentId 与节点 agentId 相同时可见。
+ */
+function visibleTo(node, opts) {
+  if (node.scope !== 'private') return true;
+  const agentId = opts && opts.agentId;
+  return typeof agentId === 'string' && agentId !== '' && agentId === node.agentId;
+}
+
+/**
  * 判断节点是否参与本轮候选。
- * archived 默认出池（includeArchived=true 才召回）；dormant 沿用 v1 语义。
+ * archived 默认出池（includeArchived=true 才召回）；dormant 沿用 v1 语义；
+ * private 记忆按 agentId 隔离。
  */
 function eligible(node, opts) {
   if (!node || node.deleted) return false;
+  if (!visibleTo(node, opts)) return false;
   if (node.archived && !opts.includeArchived) return false;
   if (node.dormant && !opts.includeDormant && !opts.includeArchived) return false;
   if (node.meta && node.meta.supersededBy && !opts.includeSuperseded) return false;
@@ -188,6 +200,7 @@ function runRecall(mem, query, options = {}) {
     includeArchived: options.includeArchived === true,
     includeDormant: options.includeDormant === true,
     includeSuperseded: options.includeSuperseded === true,
+    agentId: options.agentId,
     hops: options.hops,
     alpha: options.alpha,
     gamma: options.gamma,
@@ -231,6 +244,7 @@ function runRecall(mem, query, options = {}) {
   const profBoost = profileRecall.boostPersonalQuery(mem, qAfterTypo, {
     enabled: options.profileBoost !== false && (options.profileRecall || {}).enabled !== false,
     maxTokens: (options.profileRecall || {}).maxTokens,
+    agentId: options.agentId,
   });
 
   // 合成检索 query：纠错后的原文 + 同义词 + 画像词
@@ -454,4 +468,5 @@ module.exports = {
   runRecall,
   spread,
   eligible,
+  visibleTo,
 };

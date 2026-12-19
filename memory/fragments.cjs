@@ -33,6 +33,49 @@ const LABEL = Object.freeze({
 const HEADER = '以下是与当前问题相关的记忆（供参考，不要逐字复述；无关就别硬提）：';
 const DAY_MS = 86400000;
 
+/**
+ * 判断记忆正文的类型，供片段抽取选择保真策略。
+ *   code  ：含代码围栏、行首缩进或 C 系语句标记（; { }）
+ *   table ：含 | 分隔的多行表格
+ *   text  ：其余按纯文本处理
+ * 只识别 ASCII 分号/花括号，避免把中文括号的普通句子误判成代码。
+ */
+function detectType(text) {
+  const s = String(text == null ? '' : text);
+  if (s.includes('```') || /\n[ \t]+\S/.test(s) || /[;{}]/.test(s)) return 'code';
+  const lines = s.split('\n').filter((l) => l.trim());
+  const withPipe = lines.filter((l) => l.includes('|'));
+  // 至少两行带 | 才按表格处理（单行含 | 是普通文本，旧分支还会误判无关的 lines[1]）
+  if (withPipe.length >= 2) return 'table';
+  return 'text';
+}
+
+/**
+ * 按类型从正文里抽一段更代表性的内容，再交给 truncateChars 兜底不超预算。
+ *   code  ：超过 4 行时保头 2 行 + 尾 2 行，中段省略
+ *   table ：超过 3 行时保表头 2 行 + 末行关键数据
+ *   text  ：保首句
+ * 换行统一折叠为空格，保证仍是「一行一条」的片段格式。
+ */
+function extractForFragment(text, maxChars) {
+  const s = String(text == null ? '' : text);
+  const max = Math.max(1, Math.floor(num(maxChars, 160)));
+  const type = detectType(s);
+  let out;
+  if (type === 'code') {
+    const lines = s.split('\n');
+    out = lines.length > 4 ? lines.slice(0, 2).concat('…', lines.slice(-2)).join(' ') : s;
+  } else if (type === 'table') {
+    const lines = s.split('\n').filter((l) => l.trim());
+    out = lines.length > 3 ? lines.slice(0, 2).concat('…', [lines[lines.length - 1]]).join(' ') : lines.join(' ');
+  } else {
+    const m = s.match(/^[^。！？!?\n]+[。！？!?]?/);
+    out = m ? m[0] : s;
+  }
+  out = out.replace(/\s+/gu, ' ').trim();
+  return truncateChars(out, max);
+}
+
 /** 条目落在哪个分层桶里（draws 配额 & 标签） */
 function bucketOf(entry) {
   if (entry.arm === 'profile' || (entry.arms && entry.arms.profile)) return 'profile';
@@ -64,7 +107,7 @@ function ageText(ts, now = Date.now()) {
 /** 单行文本（`· [标签] 正文（后缀）`） */
 function lineFor(entry, query, mem, now) {
   const label = LABEL[entry.bucket] || '记忆';
-  const body = truncateChars(entry.node.text, 160);
+  const body = extractForFragment(entry.node.text, 160);
   let suffix;
   if (entry.bucket === 'profile') {
     suffix = `重要 ${num(entry.node.importance, 0.5).toFixed(2)}`;
@@ -163,6 +206,8 @@ module.exports = {
   HEADER,
   bucketOf,
   ageText,
+  detectType,
+  extractForFragment,
   lineFor,
   buildFragment,
 };

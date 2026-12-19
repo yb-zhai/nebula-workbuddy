@@ -83,11 +83,14 @@ function sharesTopic(queryGrams, nodeText) {
  * 收集库里的画像/摘要节点文本（最多 N 条，按 importance 降序）。
  * @param {any} mem NebulaMemory 实例
  * @param {number} [maxNodes=3]
+ * @param {string|undefined} [agentId] 传入时按 scope 过滤 private 画像，防跨 agent 泄露
  */
-function collectProfileNodes(mem, maxNodes = 3) {
+function collectProfileNodes(mem, maxNodes = 3, agentId) {
   const out = [];
   for (const node of mem.nodes.values()) {
     if (!node || node.deleted) continue;
+    // scope 隔离：个人化反哺里不能吸收异 agent 的 private 画像节点
+    if (node.scope === 'private' && node.agentId !== agentId) continue;
     const isProfile = node.kind === 'profile' || node.layer === 'summary'
       || (node.meta && node.meta.summary)
       || (node.kind === 'fact' && Number(node.importance) >= 0.9);
@@ -114,7 +117,7 @@ function boostPersonalQuery(mem, query, opts = {}) {
   if (!enabled) return { boosted: false, reason: 'disabled', tokens: [] };
   if (!isPersonalQuery(query)) return { boosted: false, reason: 'not-personal', tokens: [] };
 
-  const nodes = collectProfileNodes(mem, maxNodes);
+  const nodes = collectProfileNodes(mem, maxNodes, opts.agentId);
   if (!nodes.length) return { boosted: false, reason: 'no-profile', tokens: [] };
 
   // 相关性闸门：只有与 query 同话题的画像节点才参与反哺

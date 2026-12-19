@@ -360,6 +360,8 @@ function collectSummary(mem) {
   const facts = [];
   for (const n of mem.nodes.values()) {
     if (n.deleted || n.archived) continue;
+    // scope 隔离：摘要节点是 shared，绝不能把 private 记忆汇进共享摘要
+    if (n.scope === 'private') continue;
     if (n.kind === 'profile') profiles.push(n);
     else if (n.kind === 'fact') facts.push(n);
   }
@@ -448,6 +450,8 @@ function collectSummary(mem) {
 /** 找到已有的 L3 画像摘要节点 */
 function findSummaryNode(mem) {
   for (const n of mem.nodes.values()) {
+    // 摘要节点固定是 shared；private 节点不参与共享摘要
+    if (n.scope === 'private') continue;
     if (n.kind === SUMMARY_KIND && n.meta && n.meta[SUMMARY_META_KEY]) return n;
   }
   return null;

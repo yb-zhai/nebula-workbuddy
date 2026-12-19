@@ -45,6 +45,12 @@ const typoCorrect = require('./typo-fix.cjs');
 const pii = require('./pii.cjs');
 const conflict = require('./conflict.cjs');
 const pinyin = require('./pinyin.cjs');
+// 异步落盘门面（常驻 worker）：仅新增能力，原有同步 atomicWrite 路径逐字不变。
+const { AsyncAtomicWriter } = require('./async-writer.cjs');
+// 可选存储后端（默认 file 路径完全不依赖本模块；sqlite 才动态加载 adapter）。
+const storageAdapter = require('./storage-adapter.cjs');
+// 原子写原语统一一份实现（主线程与落盘 worker 共用；EPERM 重试语义不变）。
+const { atomicWrite } = require('./atomic-write.cjs');
 
 const { LAYER, EDGE_KIND, SUMMARY_KIND } = dynamics;
 
@@ -75,6 +81,9 @@ const KIND_SET = new Set([...Object.values(MEM_KIND), SUMMARY_KIND]);
 const DAY_MS = 86400000;
 const MAX_TEXT = 2000; // 单条记忆正文上限（字符）
 const MAX_TAGS = 16;
+// 原文位点缓存（LRU）总字节上限。_textCache 是节点级热点一级缓存，
+// 这里是实例级二级缓存，按不可变文件位点 `${off}:${len}` 索引。
+const TEXT_LRU_BYTES = 20 * 1024 * 1024;
 
 /** 全部可调的打分 / 行为参数（构造时用 options 覆盖，或直接传同名字段） */
 const DEFAULTS = {
@@ -248,19 +257,6 @@ function splitText(text, max = MAX_TEXT) {
   return out;
 }
 
-
-/** 同步小睡（Windows 上 rename 撞杀软/句柄时会重试） */
-function sleepMs(ms) {
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    /* 极端环境不支持 SharedArrayBuffer 时退化成忙等（可忽略） */
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      /* spin */
-    }
-  }
-}
 
 /**
  * 展示用文本归一：NFC + 折叠空白 + 去首尾空白。
@@ -513,39 +509,6 @@ function countLines(file) {
   return n;
 }
 
-/** 原子写：写 tmp → fsync → rename 覆盖；Windows 句柄占用时短暂重试 */
-function atomicWrite(file, data) {
-  const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
-  const fd = fs.openSync(tmp, 'w');
-  try {
-    fs.writeFileSync(fd, data, 'utf8');
-    try {
-      fs.fsyncSync(fd);
-    } catch {
-      /* 某些文件系统不支持 fsync，忽略 */
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  let lastErr = null;
-  for (let i = 0; i < 5; i++) {
-    try {
-      fs.renameSync(tmp, file);
-      return;
-    } catch (err) {
-      lastErr = err;
-      if (!['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) break;
-      sleepMs(15 + i * 25);
-    }
-  }
-  try {
-    fs.rmSync(tmp, { force: true });
-  } catch {
-    /* ignore */
-  }
-  throw lastErr;
-}
-
 /**
  * 清理上次运行遗留的原子写临时文件（`<file>.tmp-<pid>-<hex>`）。
  *
@@ -707,6 +670,13 @@ class NebulaMemory {
     this.fileThin = path.join(this.dir, 'index.thin.json');
     this.fileTrace = path.join(this.dir, 'trace.jsonl');
 
+    // 可选存储后端：默认 file（主路径一行不动）；sqlite 走独立模式。
+    this._backend = options.backend || 'file';
+    this._storage = null; // init 时按需创建
+    if (!['file', 'sqlite'].includes(this._backend)) {
+      throw new TypeError(`memory: 未知 backend "${this._backend}"（支持 file | sqlite）`);
+    }
+
     this.opts = { ...DEFAULTS, ...(options.options || {}) };
     // 允许在顶层直接覆盖常用参数，写起来更顺手
     for (const k of Object.keys(DEFAULTS)) {
@@ -751,6 +721,16 @@ class NebulaMemory {
     this._ready = false;
     this._initPromise = null;
     this._closed = false;
+
+    // —— 原文位点缓存（LRU，二级；_textCache 仍是节点级热点一级）——
+    /** @type {Map<string, string>} key = `${off}:${len}`，插入顺序即访问顺序（最旧在前） */
+    this._textLru = new Map();
+    this._textLruBytes = 0;
+
+    // —— 异步落盘（新增能力；懒创建，只有调用 async API 时才启 worker）——
+    this._asyncWriter = null;
+    // 热路径 index.json 快照派发到 worker 后的在途 promise（close 前等它落完）
+    this._pendingSnapshot = null;
 
     // —— 薄索引状态 ——
     /** 本次 init 是否走了薄索引路径（决定 text 是懒加载还是已在内存） */
@@ -808,6 +788,88 @@ class NebulaMemory {
     if (this._initPromise) return this._initPromise;
     this._initPromise = (async () => {
       fs.mkdirSync(this.dir, { recursive: true });
+
+      // —— 可选后端分流（默认 file 路径：以下整段不执行，行为逐字不变）——
+      if (this._backend === 'sqlite') {
+        // 硬约束：混跑/回落一律拒绝，绝不"写了 sqlite 却读不到"。
+        // 1) 同目录已有非空 nodes.jsonl（文件后端数据）→ 拒绝，避免两套数据歧义。
+        let fileBytes = 0;
+        try { fileBytes = fs.statSync(this.fileNodes).size } catch { /* 不存在 */ }
+        if (fileBytes > 0) {
+          throw new Error(
+            `memory backend=sqlite: 目录已存在非空 nodes.jsonl（文件后端数据，${fileBytes} 字节）。` +
+            `拒绝混跑，请用空目录或迁移后再开 sqlite。`
+          );
+        }
+        // 2) node:sqlite 不可用（Node<22.5 / 模块缺失）→ 直接报错，不静默回落 file。
+        let DatabaseSync;
+        try {
+          const mod = await import('node:sqlite');
+          if (typeof mod.DatabaseSync !== 'function') throw new Error('node:sqlite 无 DatabaseSync');
+          DatabaseSync = mod.DatabaseSync;
+        } catch (err) {
+          throw new Error(
+            `memory backend=sqlite: node:sqlite 不可用（${err.message}）。` +
+            `需要 Node>=22.5；不会静默回落 file，以免写入后读不到。`
+          );
+        }
+        this._storage = new storageAdapter.SqliteStorageAdapter(this.dir, DatabaseSync);
+        this._log('info', `backend=sqlite: ${this.dir}`);
+        // sqlite 模式：加载全部节点/边到内存（KV 整表读本就快），禁用薄索引与位点懒加载。
+        const recs = this._storage.readNodes();
+        for (const raw of recs) {
+          if (!raw || raw.id == null || typeof raw.text !== 'string') continue;
+          const id = String(raw.id);
+          this._raw.set(id, raw);
+          if (raw.deleted) continue;
+          const node = this._adopt(raw);
+          if (node) this.nodes.set(id, node);
+        }
+        this._nodeLines = recs.length;
+        this._nodeBytes = 0;
+        this._rawLoaded = true;
+        this._thin = false;
+        const edges = this._storage.readEdges();
+        for (const e of edges) {
+          const a = String(e.a == null ? e.source : e.a), b = String(e.b == null ? e.target : e.b);
+          if (!a || !b || a === b) continue;
+          const key = edgeKey(a < b ? a : b, a < b ? b : a);
+          if (e.deleted) { this.edgeMap.delete(key); continue; }
+          const lo = a < b ? a : b, hi = a < b ? b : a;
+          this.edgeMap.set(key, {
+            a: lo, b: hi,
+            w: clamp(num(e.w == null ? e.weight : e.w, 1), 0.01, 10),
+            kind: dynamics.isValidEdgeKind(e.kind) ? e.kind : EDGE_KIND.SEMANTIC,
+            lastFired: Number.isFinite(e.lastFired) ? e.lastFired : Number.isFinite(e.ts) ? e.ts : Date.now(),
+            fireCount: Number.isFinite(e.fireCount) ? e.fireCount : 1,
+          });
+        }
+        this._edgeLines = edges.length;
+        this._rebuildDerived();
+        const snap = this._storage.readSnapshot();
+        if (snap) this._indexMeta = snap;
+        this._ready = true;
+        this._scheduleAutoCompact();
+        this._log('info', `backend=sqlite ready: nodes=${this.nodes.size} edges=${this.edgeMap.size}`);
+        return this;
+      }
+
+      // —— 默认 file 后端：反向混跑硬拦截 ——
+      // 若同目录已有 sqlite 数据（storage.sqlite 非空），用 file 模式打开会读到空 JSONL，
+      // 造成「数据写了却看不到」。强制要求显式 backend=sqlite（或迁走 sqlite 文件）。
+      try {
+        const sqSize = fs.statSync(path.join(this.dir, 'storage.sqlite')).size;
+        if (sqSize > 0) {
+          throw new Error(
+            `memory backend=file: 目录已有 sqlite 数据（storage.sqlite ${sqSize} 字节）。` +
+            `拒绝混跑：请显式传 backend:'sqlite' 打开，或先迁移数据。`
+          );
+        }
+      } catch (err) {
+        if (err && err.message && err.message.startsWith('memory backend=file:')) throw err;
+        // 文件不存在（ENOENT）→ 正常，无 sqlite 数据
+      }
+
       // 回收上次未及清理的原子写临时文件（崩溃/重启会留下 0 字节残壳）
       try {
         const swept = cleanupStaleTmpFiles(this.dir);
@@ -899,6 +961,8 @@ class NebulaMemory {
     this._flushPending();
     this._maybeCompact();
     if (this._traceLines > num(this.opts.traceMax, 200)) this._compactTrace();
+    // 先等在途的热路径快照写盘完成，避免旧 worker 写入覆盖下面同步写的更新快照。
+    await this._awaitPendingSnapshot();
     // 快照/薄索引都是缓存，close 不能因为一次并发 rename 失败就抛异常：
     // 旧快照会在下次启动时因位点校验不符被重建，数据本身在 jsonl 里。
     try {
@@ -912,6 +976,14 @@ class NebulaMemory {
       this._log('warn', `close: index.thin.json 写入失败（下次启动会全量重建）: ${e.message}`);
     }
     this._log('info', `closed dir=${this.dir} nodes=${this.nodes.size} edges=${this.edgeMap.size}`);
+    if (this._asyncWriter) {
+      try { this._asyncWriter.close() } catch { /* ignore */ }
+      this._asyncWriter = null;
+    }
+    if (this._storage) {
+      try { this._storage.close() } catch { /* ignore */ }
+      this._storage = null;
+    }
     this._ready = false;
     this._closed = true;
   }
@@ -992,6 +1064,7 @@ class NebulaMemory {
       this._compactNodesNow = true;
       this._maybeCompact();
       this._compactNodesNow = false;
+      await this._awaitPendingSnapshot();
       this._writeIndexSnapshot();
       this._writeThinIndex();
       result.compacted = true;
@@ -1000,6 +1073,7 @@ class NebulaMemory {
     if (!dryRun) {
       this._lastSleepAt = now;
       this._indexDirty = true;
+      await this._awaitPendingSnapshot();
       this._writeIndexSnapshot();
     }
     result.after = { nodes: this.nodes.size, edges: this.edgeMap.size };
@@ -1032,6 +1106,7 @@ class NebulaMemory {
     this._maybeCompact();
     this._compactNodesNow = false;
     if (this._traceLines > num(this.opts.traceMax, 200)) this._compactTrace();
+    await this._awaitPendingSnapshot();
     this._writeIndexSnapshot();
     this._writeThinIndex();
     const after = {
@@ -1046,6 +1121,105 @@ class NebulaMemory {
     return out;
   }
 
+  /** 懒取异步落盘门面（只有调用 async API 时才启 worker）。 */
+  _getAsyncWriter() {
+    if (!this._asyncWriter) this._asyncWriter = new AsyncAtomicWriter();
+    return this._asyncWriter;
+  }
+
+  /**
+   * 异步压缩（新增 API，不改同步 compact）：与 compact 等价，但把 nodes/edges 的
+   * fsync+rename 放进 worker，await 期间主线程事件循环不阻塞。
+   *
+   * 关键：payload（lines 字符串 + offset）在主线程生成，节点状态（_off/_len/
+   * _nodeLines/_nodeBytes）在 dispatch 时立即更新——不在 worker ack 后改，
+   * 否则 await 期间召回会读到旧偏移。worker 只收纯字符串，不碰 mem/状态。
+   * @returns {Promise<{ok:boolean, durationMs:number, before:Object, after:Object, dir:string}>}
+   */
+  async compactAsync() {
+    this._assertReady();
+    // sqlite 模式没有 JSONL 可重写：走同步 compact（只写 storage 快照），不产生 nodes.jsonl
+    if (this._backend === 'sqlite') return this.compact();
+    const t = Date.now();
+    const sizeOf = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
+    const before = {
+      nodeLines: this._nodeLines,
+      edgeLines: this._edgeLines,
+      nodesMB: +(sizeOf(this.fileNodes) / 1048576).toFixed(1),
+      edgesMB: +(sizeOf(this.fileEdges) / 1048576).toFixed(1),
+      alive: { nodes: this.nodes.size, edges: this.edgeMap.size },
+    };
+    this._flushPending();
+    const writer = this._getAsyncWriter();
+
+    // await 期间若有并发写入（remember/forget 等把新行追加到了旧文件），
+    // worker 的整文件重写会盖掉那几行；检测到 this.version 变化就重序列化再写，
+    // 直到状态稳定（最多 4 轮）。重试从当前 this.nodes 重新生成，包含新写入。
+    let stable = false;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const verBefore = this.version;
+      // —— 主线程生成 payload + 立即改状态（与同步 _maybeCompact 同语义）——
+      this._clearTextLru();
+      if (this._thin) this._hydrateAll();
+      const nodeLines = [];
+      let off = 0;
+      for (const n of this.nodes.values()) {
+        const line = JSON.stringify(this._publicNode(n));
+        const len = Buffer.byteLength(line, 'utf8');
+        Object.defineProperty(n, '_off', { value: off, writable: true, enumerable: false, configurable: true });
+        Object.defineProperty(n, '_len', { value: len, writable: true, enumerable: false, configurable: true });
+        off += len + 1;
+        nodeLines.push(line);
+      }
+      const nodeData = nodeLines.length ? nodeLines.join('\n') + '\n' : '';
+      this._nodeLines = nodeLines.length;
+      this._nodeBytes = off;
+      this._thinDirty = true;
+      const edgeLines = [];
+      for (const e of this.edgeMap.values()) edgeLines.push(JSON.stringify(e));
+      const edgeData = edgeLines.length ? edgeLines.join('\n') + '\n' : '';
+      this._edgeLines = edgeLines.length;
+
+      // —— dispatch 到 worker（FIFO 保证同文件 rename 顺序）——
+      await writer.write(this.fileNodes, nodeData);
+      await writer.write(this.fileEdges, edgeData);
+      this._edgeBytes = fileBytes(this.fileEdges);
+      if (this.version === verBefore) { stable = true; break; }
+    }
+    if (!stable) this._log('warn', 'compactAsync: 写入持续并发，已重试 4 轮仍未稳定，保留最后一次快照');
+    if (this._traceLines > num(this.opts.traceMax, 200)) this._compactTrace();
+    await this._writeIndexSnapshotAsync();
+    await this._writeThinIndexAsync();
+
+    const after = {
+      nodeLines: this._nodeLines,
+      edgeLines: this._edgeLines,
+      nodesMB: +(sizeOf(this.fileNodes) / 1048576).toFixed(1),
+      edgesMB: +(sizeOf(this.fileEdges) / 1048576).toFixed(1),
+      alive: { nodes: this.nodes.size, edges: this.edgeMap.size },
+    };
+    const out = { ok: true, durationMs: Date.now() - t, before, after, dir: this.dir };
+    this._log('info', `compactAsync: nodeLines ${before.nodeLines} -> ${after.nodeLines} in ${out.durationMs}ms`);
+    return out;
+  }
+
+  /** 异步写薄索引：payload 在主线程生成，写走 worker。 */
+  async _writeThinIndexAsync() {
+    if (this._sawExternalAppend) {
+      this._log('info', 'skip thin index (external appends observed)');
+      return;
+    }
+    const payload = this._buildThinIndexPayload();
+    await this._getAsyncWriter().write(this.fileThin, JSON.stringify(payload));
+    this._thinDirty = false;
+    this._thin = true;
+  }
+
+  /** 异步写索引快照：payload 在主线程生成，写走 worker（状态在 dispatch 时更新）。 */
+  async _writeIndexSnapshotAsync() {
+    await this._dispatchIndexSnapshot();
+  }
+
   /**
    * 自动压缩调度：追加行数超过 存活×autoCompactRatio 时，延迟 autoCompactDelayMs 执行。
    * 压缩只重写存活集（亚秒级），不阻塞当前请求；阈值防抖保证一次写突发只压一次。
@@ -1055,7 +1229,7 @@ class NebulaMemory {
     const ratio = num(this.opts.autoCompactRatio, 2.5);
     if (ratio <= 0) return; // 0 = 关闭
     if (this._nodeLines <= Math.max(200, this.nodes.size * ratio)) return;
-    this._autoCompactTimer = setTimeout(() => {
+    this._autoCompactTimer = setTimeout(async () => {
       this._autoCompactTimer = null;
       if (this._closed || !this._ready) return;
       try {
@@ -1064,6 +1238,7 @@ class NebulaMemory {
         this._maybeCompact();
         this._compactNodesNow = false;
         if (this._traceLines > num(this.opts.traceMax, 200)) this._compactTrace();
+        await this._awaitPendingSnapshot();
         this._writeIndexSnapshot();
         // 压缩重写了 nodes.jsonl，偏移全部失效 → 立刻重写薄索引，
         // 否则下次启动会因位点不符回落到全量重建（2 秒级）。
@@ -1132,6 +1307,10 @@ class NebulaMemory {
     const superseded = [];
     for (const old of this.nodes.values()) {
       if (old.id === rec.id) continue;
+      // scope 隔离：冲突裁决只在同可见性组内进行（private 不能跨 agent 互斥）
+      if (old.scope === 'private' || rec.scope === 'private') {
+        if (old.scope !== rec.scope || old.agentId !== rec.agentId) continue;
+      }
       const c = old.meta && old.meta.claim;
       if (!c) continue;
       if (!conflict.isConflict(c, claim)) continue;
@@ -1256,6 +1435,7 @@ class NebulaMemory {
    * @returns {{changed:boolean, reloaded?:boolean}}
    */
   _syncExternalAppends() {
+    if (this._backend === 'sqlite') return { changed: false }; // sqlite 无 JSONL 外部追加
     if (!this._ready) return { changed: false };
     const nodeSize = fileBytes(this.fileNodes);
     const edgeSize = fileBytes(this.fileEdges);
@@ -1383,6 +1563,7 @@ class NebulaMemory {
 
   /** 文件被别的进程压缩/重写过（字节变少）→ 偏移全失效，全量重载 */
   _reloadFromDisk() {
+    this._clearTextLru(); // 文件被重写，旧位点缓存全部失效
     this._thin = false;
     this._loadNodes();
     this._loadEdges();
@@ -1408,6 +1589,7 @@ class NebulaMemory {
     });
     const profBoost = profileRecall.boostPersonalQuery(this, qAfterTypo, {
       enabled: options.profileBoost !== false,
+      agentId: options.agentId,
     });
     const extraTokens = [...synExpand.expansions, ...profBoost.tokens];
     const qEffective = extraTokens.length ? (qAfterTypo + ' ' + extraTokens.join(' ')) : qAfterTypo;
@@ -1443,6 +1625,7 @@ class NebulaMemory {
     for (const id of cand) {
       const node = this.nodes.get(id);
       if (!node) continue;
+      if (!recallArms.visibleTo(node, options)) continue; // scope 隔离（老路径）
       if (kinds && !kinds.includes(node.kind)) continue;
       if (options.tag && !node.tags.includes(options.tag)) continue;
       if (!includeArchived && node.archived) continue;
@@ -1555,7 +1738,12 @@ class NebulaMemory {
       if (list.length < 2) continue;
       for (let i = 0; i < list.length; i++) {
         for (let j = i + 1; j < list.length; j++) {
-          const key = edgeKey(list[i].id, list[j].id);
+          // scope 隔离：private 只与同 agentId 的 private 聚簇，shared 只与 shared 聚簇
+          const a = list[i], b = list[j];
+          if (a.scope === 'private' || b.scope === 'private') {
+            if (a.scope !== b.scope || a.agentId !== b.agentId) continue;
+          }
+          const key = edgeKey(a.id, b.id);
           pairShared.set(key, (pairShared.get(key) || 0) + 1);
           if (pairShared.size >= maxPairs) {
             pairOverflow = true;
@@ -1711,6 +1899,7 @@ class NebulaMemory {
     this._flushPending();
     this._maybeFlushIndex(true);
     this._indexDirty = true;
+    await this._awaitPendingSnapshot();
     this._writeIndexSnapshot();
 
     const result = {
@@ -1884,6 +2073,7 @@ class NebulaMemory {
       includeArchived,
       includeDormant,
       includeSuperseded: options.includeSuperseded === true,
+      agentId: options.agentId,
       mmrLambda: num(options.mmrLambda, this.opts.mmrLambda),
       mmrThreshold: num(options.mmrThreshold, this.opts.mmrThreshold),
     });
@@ -2303,6 +2493,9 @@ class NebulaMemory {
       act: clamp01(num(raw.act, 0)),
       actAt: Number.isFinite(raw.actAt) ? Number(raw.actAt) : 0,
       deleted: false,
+      // scope 隔离：老数据缺省 shared；private 仅同 agentId 可见
+      scope: raw.scope === 'private' ? 'private' : 'shared',
+      agentId: typeof raw.agentId === 'string' ? raw.agentId : undefined,
       _tf: null,
     };
   }
@@ -2491,6 +2684,9 @@ class NebulaMemory {
         deleted: false,
         // 向量不是每库都有（本机为 0），有才带上，避免持久化后再写回时丢字段
         vec: Array.isArray(rec[20]) ? rec[20] : undefined,
+        // scope 隔离：索引 21/22 是后加字段，老索引（长度 21）缺省 shared
+        scope: rec[21] === 1 ? 'private' : 'shared',
+        agentId: typeof rec[22] === 'string' && rec[22] ? rec[22] : undefined,
         _tf: null,
       };
       const off = num(rec[17], -1);
@@ -2583,12 +2779,23 @@ class NebulaMemory {
 
   /**
    * 按字节区间读一行原文。失败返回空串——记忆读盘失败不应该让召回整体报错。
+   * 实例级 LRU（二级）包在最外层：key 用不可变文件位点而非 node id，
+   * 因为 id 会被 _adopt/压缩复用，位点才是这段文本的唯一身份。
    * @param {number} off
    * @param {number} len
    * @returns {string}
    */
   _readTextAt(off, len) {
     if (!Number.isFinite(off) || !Number.isFinite(len) || off < 0 || len <= 0) return '';
+    // —— LRU 命中：返回值并抬到最近使用端 ——
+    const key = `${off}:${len}`;
+    const lru = this._textLru;
+    if (lru && lru.has(key)) {
+      const hit = lru.get(key);
+      lru.delete(key);
+      lru.set(key, hit);
+      return hit;
+    }
     let buf;
     try {
       const fd = fs.openSync(this.fileNodes, 'r');
@@ -2605,10 +2812,32 @@ class NebulaMemory {
     }
     try {
       const rec = JSON.parse(buf.toString('utf8'));
-      return cleanText(rec && typeof rec.text === 'string' ? rec.text : '').slice(0, MAX_TEXT);
+      const text = cleanText(rec && typeof rec.text === 'string' ? rec.text : '').slice(0, MAX_TEXT);
+      // —— LRU 回填：按 value 字节累计，超预算淘汰最旧 ——
+      if (lru && text) {
+        const bytes = Buffer.byteLength(text, 'utf8');
+        if (bytes <= TEXT_LRU_BYTES) {
+          lru.set(key, text);
+          this._textLruBytes += bytes;
+          while (this._textLruBytes > TEXT_LRU_BYTES && lru.size) {
+            const oldestKey = lru.keys().next().value;
+            const oldest = lru.get(oldestKey);
+            lru.delete(oldestKey);
+            this._textLruBytes -= Buffer.byteLength(oldest, 'utf8');
+          }
+        }
+      }
+      return text;
     } catch {
       return '';
     }
+  }
+
+  /** 清空原文位点 LRU（压缩/外部重写/全量回填后调用，位点已失效或缓存无意义） */
+  _clearTextLru() {
+    if (!this._textLru) return;
+    this._textLru.clear();
+    this._textLruBytes = 0;
   }
 
   /**
@@ -2618,6 +2847,7 @@ class NebulaMemory {
    */
   _hydrateAll() {
     if (!this._thin) return 0;
+    this._clearTextLru(); // 全量回填后 text 已在节点内存里，位点缓存无意义
     // 只处理真正「惰性」的节点：全量加载模式下节点本来就有 text，不该再读一遍盘
     let lazy = 0;
     for (const n of this.nodes.values()) {
@@ -2679,13 +2909,8 @@ class NebulaMemory {
    * 落薄索引快照。
    * 只写骨架：元数据 + 词频 + 原文偏移 + 边表，绝不写原文。
    */
-  _writeThinIndex() {
-    if (this._sawExternalAppend) {
-      // 本实例的 nodes 视图缺了别人写的行，写出去就是「大小对、行数少」的假索引。
-      // 放弃写：让磁盘上那份旧索引继续失效，下一个进程会全量重建（慢一次，但数据不丢）。
-      this._log('info', 'skip thin index: external appends were observed (view is incomplete)');
-      return;
-    }
+  /** 构造薄索引 payload（纯主线程，同步/异步落盘共用，避免逻辑漂移）。 */
+  _buildThinIndexPayload() {
     const sizeOf = (f) => {
       try {
         return fs.statSync(f).size;
@@ -2722,6 +2947,8 @@ class NebulaMemory {
         Number.isFinite(n._len) ? n._len : -1,
         tfPairs,
         n.vec && n.vec.length ? n.vec : 0,
+        n.scope === 'private' ? 1 : 0, // 21: scope（1=private，缺省/0=shared）
+        n.agentId || '', // 22: agentId（老索引无此位，读侧缺省 shared/undefined）
       ]);
     }
     const edges = [];
@@ -2752,7 +2979,18 @@ class NebulaMemory {
       nodes,
       edges,
     };
-    atomicWrite(this.fileThin, JSON.stringify(payload));
+    return payload;
+  }
+
+  _writeThinIndex() {
+    if (this._backend === 'sqlite') return; // sqlite 无字节位点，薄索引无意义；数据已在 KV
+    if (this._sawExternalAppend) {
+      // 本实例的 nodes 视图缺了别人写的行，写出去就是「大小对、行数少」的假索引。
+      // 放弃写：让磁盘上那份旧索引继续失效，下一个进程会全量重建（慢一次，但数据不丢）。
+      this._log('info', 'skip thin index: external appends were observed (view is incomplete)');
+      return;
+    }
+    atomicWrite(this.fileThin, JSON.stringify(this._buildThinIndexPayload()));
     this._thinDirty = false;
     this._thin = true;
   }
@@ -2838,6 +3076,9 @@ class NebulaMemory {
     }
     if (n.vec) rec.vec = n.vec;
     if (n.createdAt) rec.createdAt = n.createdAt;
+    // scope 隔离：只落非默认值，老库/老工具读起来无感
+    if (n.scope === 'private') rec.scope = 'private';
+    if (n.agentId) rec.agentId = n.agentId;
     if (n.deleted) {
       rec.deleted = true;
       rec.deletedAt = n.deletedAt || Date.now();
@@ -2847,6 +3088,13 @@ class NebulaMemory {
 
   _appendNode(n) {
     const rec = this._publicNode(n);
+    if (this._backend === 'sqlite') {
+      this._storage.appendNode(rec);
+      this._raw.set(n.id, rec);
+      this._nodeLines++;
+      this._writesSinceIndex++;
+      return;
+    }
     // 写之前先看：文件比我以为的长 → 别的进程追加过，我的视图已经不全
     if (this._nodeBytes > 0 && fileBytes(this.fileNodes) !== this._nodeBytes) this._sawExternalAppend = true;
     const pos = appendLine(this.fileNodes, rec);
@@ -2886,6 +3134,12 @@ class NebulaMemory {
 
   /** 追加一行边记录（同一对端点后写覆盖先写） */
   _saveEdge(edge) {
+    if (this._backend === 'sqlite') {
+      this._storage.appendEdge({ ...edge, ts: Date.now() });
+      this._edgeLines++;
+      this._writesSinceIndex++;
+      return;
+    }
     if (this._edgeBytes > 0 && fileBytes(this.fileEdges) !== this._edgeBytes) this._sawExternalAppend = true;
     const pos = appendLine(this.fileEdges, { ...edge, ts: Date.now() });
     if (pos) this._edgeBytes = pos.end;
@@ -2909,6 +3163,12 @@ class NebulaMemory {
     if (ma) ma.delete(edge.b);
     const mb = this.adj.get(edge.b);
     if (mb) mb.delete(edge.a);
+    if (this._backend === 'sqlite') {
+      this._storage.appendEdge({ a: edge.a, b: edge.b, deleted: true, ts: Date.now() });
+      this._edgeLines++;
+      this._writesSinceIndex++;
+      return;
+    }
     const pos = appendLine(this.fileEdges, { a: edge.a, b: edge.b, deleted: true, ts: Date.now() });
     if (pos) this._edgeBytes = pos.end;
     this._edgeLines++;
@@ -3007,15 +3267,80 @@ class NebulaMemory {
   _maybeFlushIndex(force = false) {
     if (!this._indexDirty) return;
     if (!force && this._writesSinceIndex < this.opts.indexFlushEvery) return;
+    // 热路径：index.json 快照的 fsync/rename 派发到 worker，主线程不再阻塞。
+    // 状态在 dispatch 时立即更新，失败由 _dispatchIndexSnapshot 内部恢复脏标记；
+    // 绝不把异常抛给 remember（index.json 是快照缓存，不是真相源）。
+    this._dispatchIndexSnapshot();
+  }
+
+  /**
+   * 把 index.json 快照写入派发到 worker（remember/observe/tick 自动 flush 的热路径）。
+   *
+   * - payload 在主线程构造（遍历 this.nodes / this.postings，状态只主线程改）
+   * - 状态（_indexDirty / _writesSinceIndex / _indexMeta）在 dispatch 时立即更新，
+   *   不等 ack
+   * - worker 只收到纯字符串，不传 mem 实例
+   * - 写失败恢复 _indexDirty 让下次触发重试，异常绝不抛给 remember
+   */
+  _dispatchIndexSnapshot() {
+    if (this._backend === 'sqlite') {
+      try {
+        this._writeIndexSnapshot(); // sqlite: storage.writeSnapshot 同步，无 worker
+      } catch (e) {
+        this._log('warn', `index.json 快照写入失败（保留脏标记，稍后重试）: ${e.message}`);
+        this._writesSinceIndex = 0;
+      }
+      return Promise.resolve();
+    }
+    let payload;
+    let json;
     try {
-      this._writeIndexSnapshot();
+      payload = this._buildIndexSnapshotPayload();
+      json = JSON.stringify(payload);
     } catch (e) {
-      // index.json 是快照缓存，不是真相源：多进程同时 flush 时 rename 会撞
-      // EPERM/EBUSY（Windows 上尤其常见）。这里绝不能把异常抛给 remember——
-      // 2026-12-01 并发压测里一个进程因此中断，丢了 1000 条正在写的数据。
-      this._log('warn', `index.json 快照写入失败（保留脏标记，稍后重试）: ${e.message}`);
-      // 推迟到下一次 indexFlushEvery 再试，避免每次写入都撞一次
+      this._log('warn', `index.json 快照构造失败（保留脏标记）: ${e.message}`);
       this._writesSinceIndex = 0;
+      return Promise.resolve();
+    }
+    // dispatch 时立即更新状态（不等 ack）
+    this._indexDirty = false;
+    this._writesSinceIndex = 0;
+    this._indexMeta = {
+      app: APP,
+      indexVersion: INDEX_VERSION,
+      builtAt: payload.builtAt,
+      nodes: payload.nodes,
+      edges: payload.edges,
+      tokens: payload.tokens,
+      trace: payload.trace,
+      traceSeq: payload.traceSeq,
+      recallTotal: payload.recallTotal,
+      lastConsolidateAt: payload.lastConsolidateAt,
+      lastTickAt: payload.lastTickAt,
+      lastSleepAt: payload.lastSleepAt,
+    };
+    let p;
+    try {
+      p = this._getAsyncWriter().write(this.fileIndex, json).catch((e) => {
+        this._indexDirty = true;
+        this._log('warn', `index.json 快照写入失败（保留脏标记，稍后重试）: ${e.message}`);
+      });
+    } catch (e) {
+      this._indexDirty = true;
+      this._log('warn', `index.json 快照写入失败（保留脏标记，稍后重试）: ${e.message}`);
+      return Promise.resolve();
+    }
+    this._pendingSnapshot = p;
+    return p;
+  }
+
+  /** 等待在途的 index.json 快照写盘（同步写快照前调用，避免旧 worker 写入覆盖新快照）。 */
+  async _awaitPendingSnapshot() {
+    // 循环到清空：await 期间可能又有新的快照派发（并发写），要一并等到落完。
+    while (this._pendingSnapshot) {
+      const p = this._pendingSnapshot;
+      try { await p } catch { /* 已内部记录 */ }
+      if (this._pendingSnapshot === p) this._pendingSnapshot = null;
     }
   }
 
@@ -3031,6 +3356,7 @@ class NebulaMemory {
    */
   async snapshotFlat() {
     if (!this._ready) return { ok: false, nodes: 0, compacted: false };
+    await this._awaitPendingSnapshot();
     const onDisk = this._nodeLines + this._pending.size;
     const complete = onDisk === this.nodes.size;
     // 节点全在、索引也是这次启动刚写下的 → 已经自洽，什么都不用做
@@ -3046,6 +3372,7 @@ class NebulaMemory {
       this._compactNodesNow = false;
     }
     this._flushPending();
+    await this._awaitPendingSnapshot();
     try {
       this._writeIndexSnapshot();
     } catch (e) {
@@ -3059,7 +3386,8 @@ class NebulaMemory {
     this._log('info', `snapshot dir=${this.dir} nodes=${this.nodes.size} onDiskBefore=${onDisk} compacted=${needCompact}`);
     return { ok: true, nodes: this.nodes.size, compacted: needCompact };
   }
-  _writeIndexSnapshot() {
+  /** 构造 index.json 快照 payload（纯主线程，同步/异步落盘共用）。 */
+  _buildIndexSnapshotPayload() {
     /** 注意：用 null 原型，避免 token 恰好叫 "__proto__" 时改坏对象 */
     const postings = Object.create(null);
     for (const [token, ids] of this.postings) {
@@ -3068,7 +3396,7 @@ class NebulaMemory {
       if (token.startsWith('py:') || token.startsWith('pyi:')) continue;
       if (ids.size) postings[token] = Array.from(ids);
     }
-    const payload = {
+    return {
       app: APP,
       indexVersion: INDEX_VERSION,
       builtAt: new Date().toISOString(),
@@ -3084,6 +3412,16 @@ class NebulaMemory {
       lastSleepAt: this._lastSleepAt,
       postings,
     };
+  }
+
+  _writeIndexSnapshot() {
+    const payload = this._buildIndexSnapshotPayload();
+    if (this._backend === 'sqlite') {
+      this._storage.writeSnapshot(payload);
+      this._indexDirty = false;
+      this._writesSinceIndex = 0;
+      return;
+    }
     atomicWrite(this.fileIndex, JSON.stringify(payload));
     this._indexDirty = false;
     this._writesSinceIndex = 0;
@@ -3117,8 +3455,10 @@ class NebulaMemory {
   }
 
   _maybeCompact() {
+    if (this._backend === 'sqlite') return; // sqlite 覆盖写天然无追加历史，无需压缩
     const nodeLimit = Math.max(200, Math.floor(this.nodes.size * this.opts.compactionRatio));
     if (this._compactNodesNow || this._nodeLines > nodeLimit) {
+      this._clearTextLru(); // 即将重写 nodes.jsonl，所有位点失效
       // 压缩要写完整正文：薄索引模式下先把原文一次性读回（单次顺序读），
       // 否则 _publicNode 会逐条触发 pread，几千个节点就是几千次磁盘寻道。
       if (this._thin) this._hydrateAll();
@@ -3309,6 +3649,11 @@ class NebulaMemory {
     for (const id of cand) {
       const n = this.nodes.get(id);
       if (!n || n.kind !== rec.kind) continue;
+      // scope 隔离：private 记忆不与其它 agent 的 private/shared 记忆合并；
+      // 新写入为 shared 时也不吸收 private 节点（否则等于跨 agent 泄露）。
+      if (n.scope === 'private' || rec.scope === 'private') {
+        if (n.scope !== rec.scope || n.agentId !== rec.agentId) continue;
+      }
       const lenOld = n.text ? n.text.length : 0;
       if (Math.max(lenOld, lenNew) > 60 && Math.abs(lenOld - lenNew) > Math.max(30, 0.5 * Math.max(lenOld, lenNew))) continue;
       const sim = this._tfidfCosinePair(rec._tf, n._tf);
@@ -3392,6 +3737,9 @@ class NebulaMemory {
       actAt: 0,
       createdAt: now,
       deleted: false,
+      // scope 隔离：默认 shared；private 记忆只对同 agentId 可见
+      scope: input.scope === 'private' ? 'private' : 'shared',
+      agentId: typeof input.agentId === 'string' && input.agentId ? input.agentId : undefined,
       _tf: null,
     };
     // 脱敏审计痕迹：只记录类型，不记录原值（便于「这条被改过什么」可追溯）
@@ -3453,6 +3801,9 @@ class NebulaMemory {
       actAt: 0,
       createdAt: now,
       deleted: false,
+      // scope 隔离：提炼出的 fact 继承代表节点（同组成员）的可见性
+      scope: rep.scope === 'private' ? 'private' : 'shared',
+      agentId: rep.agentId,
     };
     draft._tf = this._tfFor(draft);
     return draft;
@@ -3533,4 +3884,5 @@ module.exports = {
   cleanText,
   atomicWrite,
   readJsonl,
+  AsyncAtomicWriter,
 };
