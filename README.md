@@ -83,6 +83,11 @@ npx -y nebula-workbuddy-mcp info
 能输出一段 JSON（含 `workbuddy.home` / `memory.dir` 等路径）且不报错，就说明包本身没问题；
 再重启 WorkBuddy，看 MCP 列表里的状态灯。
 
+> **要和本机 DSH 的「记忆星云」共用一份记忆库？** 见
+> [docs/DSH-WORKBUDDY-SHARED-MEMORY.md](docs/DSH-WORKBUDDY-SHARED-MEMORY.md)：
+> 共享配置（`NEBULA_DATA_DIR` + `NEBULA_WATCH_EXTERNAL_WRITES=1`）、双向互通实测数据、
+> 维护约定与冷启动慢的注意事项（含 `scripts/prewarm.mjs`）。
+
 ## 二、工具
 
 | 工具 | 作用 | 关键参数 |
