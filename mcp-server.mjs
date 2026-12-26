@@ -110,6 +110,18 @@ const NS_PROP = {
   description: '记忆库分区（可选）。不填=默认库；填了用独立子库（如项目名），各库互不干扰。仅字母数字、_、-，≤64 字符。',
 }
 
+const AGENT_ID_PROP = {
+  type: 'string',
+  description: '本端 agent 标识（如 workbuddy / dsh）。private 记忆仅同 agentId 可见；不填时用环境变量 NEBULA_AGENT_ID（若已配置）。',
+}
+
+// 显式参数优先；缺省回落到环境变量 NEBULA_AGENT_ID，避免依赖模型每次手填端名。
+function resolveAgentId(v) {
+  if (v != null && String(v) !== '') return String(v)
+  const fallback = process.env.NEBULA_AGENT_ID
+  return fallback != null && String(fallback) !== '' ? String(fallback) : undefined
+}
+
 const TOOLS = [
   {
     name: 'recall',
@@ -125,6 +137,7 @@ const TOOLS = [
         strategy: { type: 'string', enum: ['lex', 'graph', 'hybrid'], description: '召回策略，默认 hybrid（四臂融合）' },
         explain: { type: 'boolean', description: 'true = 返回打分拆解（parts）与命中词（matchedTerms），默认 false' },
         namespace: NS_PROP,
+        agentId: AGENT_ID_PROP,
       },
       required: ['query'],
     },
@@ -141,6 +154,7 @@ const TOOLS = [
         limit: { type: 'number', description: '最多分析条数，默认 6' },
         strategy: { type: 'string', enum: ['lex', 'graph', 'hybrid'], description: '按哪种策略解释，默认 hybrid' },
         namespace: NS_PROP,
+        agentId: AGENT_ID_PROP,
       },
       required: ['query'],
     },
@@ -157,6 +171,8 @@ const TOOLS = [
         importance: { type: 'number', minimum: 0, maximum: 1, description: '重要性 0~1，1.0=永久置顶' },
         tags: { type: 'array', items: { type: 'string' }, description: '标签，便于按 tag 过滤' },
         namespace: NS_PROP,
+        scope: { type: 'string', enum: ['shared', 'private'], description: '可见性：shared（默认，所有端可见）或 private（仅同 agentId 可见）' },
+        agentId: AGENT_ID_PROP,
       },
       required: ['text'],
     },
@@ -171,6 +187,7 @@ const TOOLS = [
         limit: { type: 'number', description: '最多几条，默认 8' },
         maxChars: { type: 'number', description: '记忆块字符上限，默认 800' },
         namespace: NS_PROP,
+        agentId: AGENT_ID_PROP,
       },
       required: ['query'],
     },
@@ -228,6 +245,13 @@ async function callTool(name, args = {}, defaultMem) {
       if (args.kind) input.kind = args.kind
       if (args.importance != null) input.importance = Number(args.importance)
       if (Array.isArray(args.tags)) input.tags = args.tags.map(String)
+      const scope = args.scope ? String(args.scope) : undefined
+      const agentId = resolveAgentId(args.agentId)
+      if (scope === 'private' && !agentId) {
+        throw new Error('scope=private 需要 agentId（可在参数中传入，或配置环境变量 NEBULA_AGENT_ID）')
+      }
+      if (scope) input.scope = scope
+      if (agentId) input.agentId = agentId
       const r = await mem.remember(input)
       return text(`${JSON.stringify({ id: r.id, deduped: r.deduped })}`)
     }
@@ -243,6 +267,7 @@ async function callTool(name, args = {}, defaultMem) {
         debug: explain,
         kinds: args.kind ? [args.kind] : undefined,
         tag: args.tag ? String(args.tag) : undefined,
+        agentId: resolveAgentId(args.agentId),
       })
       if (!hits.length) return text('（记忆库里没有相关记忆）')
       if (explain) {
@@ -264,7 +289,7 @@ async function callTool(name, args = {}, defaultMem) {
       const query = String(args.query || '')
       const limit = clampLimit(args.limit, 6)
       const strategy = normalizeStrategy(args.strategy)
-      let hits = await mem.recall(query, { limit, strategy, debug: true })
+      let hits = await mem.recall(query, { limit, strategy, debug: true, agentId: resolveAgentId(args.agentId) })
       if (args.id) hits = hits.filter((h) => h.id === String(args.id))
       if (!hits.length) return text('（没有命中：query 与记忆无共同词，或候选都因 dormant/archived/冲突未召回）')
       const note = strategy === 'lex'
@@ -280,7 +305,7 @@ async function callTool(name, args = {}, defaultMem) {
     case 'recall_context': {
       const query = String(args.query || '')
       const limit = clampLimit(args.limit, 8)
-      const hits = await mem.recall(query, { limit })
+      const hits = await mem.recall(query, { limit, agentId: resolveAgentId(args.agentId) })
       if (!hits.length) return text('（记忆库里没有相关记忆）')
       const block = mem.renderContext(hits, {
         maxChars: Math.max(200, Math.min(2000, Number(args.maxChars) || 800)),
