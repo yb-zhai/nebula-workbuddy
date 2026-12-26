@@ -4,6 +4,8 @@
 
 ## 一、发布流程
 
+> 2026-12-27 起仓库新增 `.github/workflows/release.yml`，推荐用 GitHub Actions 发布 npm（见第六节）；下面的手工命令仍然可用作兜底。
+
 ```powershell
 cd E:\DSHN\build\nebula-workbuddy-mcp
 
@@ -178,3 +180,32 @@ npm run check:versions:strict
 > **不会**误报 `NAMING.md` / `RELEASE.md` 里的历史发版记录。
 
 **提醒**：`1.0.4` 是误发占号版本（见上表），已从 `1.0.5` 续上，往后正常递增即可。
+
+## 六、GitHub Actions 发布（2026-12-27 起）
+
+`.github/workflows/release.yml` 已随 `1.2.1` 入库：
+
+- 触发：push tag `v*`，或 Actions → Release → Run workflow
+- 步骤：校验 `package.json` 版本 == tag（去 `v`）→ `npm view nebula-workbuddy-mcp@版本` 已存在则跳过 → 有 `NPM_TOKEN` secret 就用 `npm publish --access public`，为空则尝试 npm Trusted Publishing（OIDC，`--provenance`）→ `gh release create --generate-notes` 建 GitHub Release
+- 需要配置 Repository secret **`NPM_TOKEN`**（`yb-zhai/nebula-workbuddy`；`yb-zhai/agent-memory` 也配一份给 `dsh-nebula-memory`）：
+  - npmjs Access Tokens → **Granular**（或 Automation）；Permissions **Read and write (publish and stage)**；Packages 选 `All packages` 或同时选中 `nebula-workbuddy-mcp` 与 `dsh-nebula-memory`；**Bypass 2FA 勾选**；Allowed IP ranges **留空**；Expiration 选 90 days 等短期值
+  - npm 计划 2027-01 撤销「可绕过 2FA 直接发布」的 token；长期改用 Trusted Publishing / OIDC，或届时换成 stage-only token + 审批
+  - **不要把 token 写进仓库文件或对话**；只放 GitHub Actions secret / 本地临时 npmrc
+- 为空时的真实报错（2026-12-27）：workflow 注解 `NPM_TOKEN secret is empty; trying OIDC` → `ENEEDAUTH`；此时可临时用有效 token 本地 `npm publish --access public --userconfig <临时npmrc>`，或先配 secret 再触发。本机 `.npmrc` 可能保存的是旧 token（`npm whoami` 401），不要假设它与 GitHub secret 同步。
+
+### 下次发版顺序（WorkBuddy）
+
+1. 同步引擎并验证：`node scripts/sync-engine.mjs --check`（「与引擎源完全一致」）、`node verify.mjs`、`node verify-shared-scope.mjs`、`node scripts/check-external-append-race.mjs`
+2. 四处版本号同步：`package.json`、`mcp-server.mjs` 的 `VERSION`、`connector-submission/connector-meta.json`、`README.md` 的 `nebula-workbuddy-mcp@x.y.z`；跑 `node scripts/check-versions.mjs --strict`
+3. 更新 `README.md` 版本线/更新记录、本文件第四节版本历史表与 `NAMING.md` 已发布范围
+4. `npm pack --dry-run` 确认只包含包内文件（不含 docs/connector-submission）
+5. 提交 `chore(release): x.y.z`，打并推送 `vx.y.z` tag → 触发 Release workflow
+6. 等 npm staged 窗口结束，核对 `https://registry.npmjs.org/nebula-workbuddy-mcp` 的 `dist-tags.latest` 与 `versions`；确认 GitHub Release 创建成功
+7. 若 tag 推送时 `NPM_TOKEN` 尚不可用：先本地用有效 token 发布并等 latest 生效，再推 tag；workflow 会因 `npm view` 已存在而跳过 publish，只建 GitHub Release
+
+### 2026-12-27 实际发布记录（1.2.1）
+
+- `nebula-workbuddy-mcp@1.2.1` 已发布，latest=1.2.1，2026-12-26T17:34:09Z；tag `v1.2.1`，commit `a128848`
+- 内容：MCP 工具透传 `scope`/`agentId`（`remember`/`recall`/`explain_recall`/`recall_context`），private 缺 agentId 直接报错；同步引擎 `bdffb3e`（外部追加未吸收先同步再落盘）；新增 `verify-shared-scope.mjs`
+- tag 触发的 Release workflow 成功（run `51983573469`）：`Publish to npm` 发现 1.2.1 已存在而跳过，`Create GitHub Release` 成功
+- 当时 `NPM_TOKEN` secret 为空（由之前 agent-memory workflow 的 `npm-auth` 注解确认）；实际 npm 发布是用有效 token 在本机执行（临时 npmrc 已清理）。下次请先配置 `NPM_TOKEN` secret
