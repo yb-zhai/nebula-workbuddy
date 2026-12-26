@@ -1,0 +1,99 @@
+name: Release
+
+# 打 v* tag 或手动 dispatch 触发：发布 npm（版本已存在则跳过）并创建 GitHub Release。
+# npm 认证优先用 NPM_TOKEN secret；为空时尝试 npm Trusted Publishing (OIDC)。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（留空=最新 tag）'
+        required: false
+      title:
+        description: 'Release 标题（留空=使用 tag）'
+        required: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Resolve and validate tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-}"
+          if [ -z "$TAG" ]; then
+            if [ "${{ github.ref_type }}" = "tag" ]; then
+              TAG="${GITHUB_REF_NAME}"
+            else
+              TAG="$(git describe --tags --abbrev=0)"
+            fi
+          fi
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "v$PKG_VERSION" != "$TAG" ]; then
+            echo "package.json version ($PKG_VERSION) != tag ($TAG)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+          echo "resolved tag=$TAG version=$PKG_VERSION"
+
+      - name: Publish to npm
+        env:
+          PKG_VERSION: ${{ steps.tag.outputs.version }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          PKG=$(node -p "require('./package.json').name")
+          if npm view "$PKG@$PKG_VERSION" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "$PKG@$PKG_VERSION already exists on npm — skip publish"
+            exit 0
+          fi
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::notice title=npm-auth::NPM_TOKEN secret is set"
+            if ! npm publish --access public 2>&1 | tee publish.log; then
+              MSG=$(grep -E 'npm (error|ERR!)' publish.log | tr '\n' ' ' | cut -c1-700)
+              echo "::error title=npm-publish-failed(token)::${MSG:-npm publish failed}"
+              exit 1
+            fi
+          else
+            echo "::notice title=npm-auth::NPM_TOKEN secret is empty; trying OIDC"
+            if ! npm publish --access public --provenance 2>&1 | tee publish.log; then
+              MSG=$(grep -E 'npm (error|ERR!)' publish.log | tr '\n' ' ' | cut -c1-700)
+              echo "::error title=npm-publish-failed(oidc)::${MSG:-npm publish failed}"
+              exit 1
+            fi
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          TITLE: ${{ github.event.inputs.title }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+            exit 0
+          fi
+          RELEASE_TITLE="${TITLE:-$TAG}"
+          gh release create "$TAG" --title "$RELEASE_TITLE" --generate-notes

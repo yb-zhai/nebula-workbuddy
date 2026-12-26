@@ -107,6 +107,7 @@ npm 的策略时间线：
 | **1.0.9** | **引擎跟进 2.3.0**：新增 `watchExternalWrites` 开关（多进程下不重启也能看到别人新写入）；并发写偏移与薄索引校验修复 | `mcp-server.mjs` 8/4（接线 `ENGINE_OPTS`，读环境变量 `NEBULA_WATCH_EXTERNAL_WRITES=1`）、`store.cjs` 206/11；引擎与 nebula-memory-mcp 1.2.6 一致 |
 | **1.0.10** | **引擎跟进 2.4.0（Sleep Cycle）**：低峰期纯规则保洁（断边 / 寒暄归档 / 物理压实，0 token）；`close()` 时低频自动调度 | `store.cjs` +124/−0；引擎与 nebula-memory-mcp 1.3.1 一致；WorkBuddy 侧不暴露开关 |
 | **1.0.11** | **引擎跟进 2.5.0（冲突裁决）**：新增 `conflict.cjs`，写入时识别「同主体、同谓词、极性相反」的旧陈述并标 `superseded`（只降权不删除） | 新增 `conflict.cjs`（121 行）+ `store.cjs` 46/2 + `recall.cjs` 2/0；引擎与 nebula-memory-mcp 1.3.2 一致；召回默认过滤，`includeSuperseded` 未暴露 |
+| **1.2.1** | **多端共享 scope/agentId + 外部追加偏移量修复**：MCP 记忆工具透传 `scope`/`agentId`，private 缺 agentId 直接报错；同步上游 2.12.3 的 `bdffb3e` | tarball 实测（1.2.0→1.2.1）：README.md +12/−5、mcp-server.mjs +28/−3、memory/store.cjs +13/−3、package.json +1/−1；无新增/删除文件 |
 
 > **1.0.4 是误发占号版本**（排查 staged 窗口时重复发了一次，内容与 1.0.3 相同，`npm unpublish` 被 403），
 > 所以版本号从 1.0.3 直接跳到 1.0.5 续上，**不影响后续发版**。

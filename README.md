@@ -220,7 +220,7 @@ node mcp-server.mjs info
 - WorkBuddy 运行中导入是安全的：它只读 transcript 和 sqlite（readOnly），写入的是自己的记忆库。
 - 本版是**独立包**，引擎在 `memory/` 有副本。引擎改动请在 `nebula-memory-mcp` 那条线上做，
   然后 `node scripts/sync-engine.mjs` 同步过来（`--check` 只比对不写）。
-- 源码版本 `nebula-workbuddy-mcp@1.2.0`（本次同步上游 2.12.0 的 scope 隔离 / LRU 文本缓存 / Worker 异步写盘 / SQLite 后端；已发布到 npm（latest = 1.2.0））。
+- 源码版本 `nebula-workbuddy-mcp@1.2.1`（本次：MCP 工具透传 `scope`/`agentId`，private 缺 agentId 直接报错；引擎同步上游 2.12.3 的外部追加偏移量修复。已发布到 npm（latest = 1.2.1））。
   注意别和 npm 上的 `agent-memory`（他人占用的空壳包）、`agent-memory-mcp`（他人的同名项目）混淆。
   发版流程与已知坑见 [RELEASE.md](RELEASE.md)（staged 窗口会临时 404、2FA-bypass token 2027-01 停用）。
 
@@ -264,7 +264,8 @@ node handshake.mjs --query "测试"
 
 | 上游 `agent-memory` | `nebula-memory-mcp` | 本项目 | 关系 |
 |---|---|---|---|
-| **2.12.2**（上游最新，2026-12-22） | **1.4.8** | **1.2.0**（已发布） | ✅ 引擎与上游 2.12.0 一致（同步 5 个改动文件 + 4 个新模块：scope 隔离 / LRU / 写盘 Worker / SQLite 适配器） |
+| **2.12.3**（上游最新，2026-12-26） | **1.4.8**（本地工作副本已对齐；npm 未重发） | **1.2.1**（已发布） | ✅ 引擎与上游 2.12.3 一致（外部追加先吸收修复 + MCP 工具 `scope`/`agentId` 透传） |
+| **2.12.2**（上游，2026-12-22） | **1.4.8** | **1.2.0**（已发布） | ✅ 引擎与上游 2.12.0 一致（同步 5 个改动文件 + 4 个新模块：scope 隔离 / LRU / 写盘 Worker / SQLite 适配器） |
 | **2.11.7**（上游最新，2026-12-17） | **1.4.6**（已发布） | **1.1.3**（已发布） | ✅ 引擎与上游 2.11.7 一致（本次同步 tick 脏写修复，`memory/store.cjs` 1 个文件） |
 | **2.11.5**（引擎跟进 2.10.0 FSRS） | **1.4.6**（已发布） | **1.1.2**（已发布） | ✅ 已移植 FSRS 保留度重排，引擎与上游 2.10.0 口径一致（排序有变化） |
 | **2.11.5**（上游，2026-12-10） | **1.4.5**（已发布，引擎仍 2.8.1） | **1.1.1**（已发布） | ⚠️ 上游已到 2.11.5，下游引擎停在 **2.8.1**，**尚未跟进** |
@@ -298,6 +299,7 @@ npx -y nebula-workbuddy-mcp@latest   # 不带版本号时 npx 默认取 latest
 
 | 版本 | 上线 | 跟进上游 | 更新 | 说明 |
 |---|---|---|---|---|
+| **1.2.1** | 12-27 | 2.12.3 / mcp 1.4.8 | **多端共享 scope/agentId + 外部追加修复** | MCP 工具 `remember` / `recall` / `explain_recall` / `recall_context` 透传 `scope`/`agentId`，private 缺 agentId 直接报错；引擎同步上游 2.12.3 的 `bdffb3e`（外部追加未吸收时先同步再落盘）；新增 `verify-shared-scope.mjs` |
 | **1.2.0** | 12-22 | 2.12.2 / mcp 1.4.8 | **scope 隔离 + 写盘 Worker + SQLite** | 同步上游 `memory/` 全部改动（新增 atomic-write / async-writer / atomic-write-worker / storage-adapter 4 个模块；新增 LRU、按角色压缩片段） |
 | **1.1.3** | 12-17 | 2.11.7 / mcp 1.4.6 | **tick 脏写修复** | 同步上游：`memory/store.cjs` 的 tick 仅在 `_indexDirty` 时写 index.json 快照（不再每 1.5s 无条件重写）；引擎与上游 2.11.7 一致 |
 | **1.1.2** | 12-12 | 2.10.0 / mcp 1.4.6 | **FSRS 保留度重排** | 从上游移植 `dynamics/recall/store.cjs`：R=exp(-Δt/S)，旧节点回落 `halfLifeDays`；`check-act-retention` 15/15 通过。**召回排序口径变更**，首次召回结果可能与旧版不同 |
