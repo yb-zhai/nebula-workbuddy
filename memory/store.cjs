@@ -3095,8 +3095,14 @@ class NebulaMemory {
       this._writesSinceIndex++;
       return;
     }
-    // 写之前先看：文件比我以为的长 → 别的进程追加过，我的视图已经不全
-    if (this._nodeBytes > 0 && fileBytes(this.fileNodes) !== this._nodeBytes) this._sawExternalAppend = true;
+    // 写之前先看：文件比我以为的长 → 别的进程追加过且尚未吸收。
+    // 必须先吸收再追加：否则本行落盘后 pos.end 越过未吸收的外部行，
+    // _nodeBytes 直接跳到文件尾，外部行被「标记为已消费」却从未进索引，
+    // 本进程永远召回不到（直到重启/重载），后续 compact 还会把它们物理删除。
+    if (this._nodeBytes > 0 && fileBytes(this.fileNodes) !== this._nodeBytes) {
+      this._sawExternalAppend = true;
+      this._syncExternalAppends();
+    }
     const pos = appendLine(this.fileNodes, rec);
     if (pos) this._nodeBytes = pos.end;
     // 记下这一行的位置：薄索引写盘时要用它做原文懒加载
@@ -3140,7 +3146,11 @@ class NebulaMemory {
       this._writesSinceIndex++;
       return;
     }
-    if (this._edgeBytes > 0 && fileBytes(this.fileEdges) !== this._edgeBytes) this._sawExternalAppend = true;
+    // 同 _appendNode：外部追加未吸收时先吸收，防止 _edgeBytes 越过外部边行
+    if (this._edgeBytes > 0 && fileBytes(this.fileEdges) !== this._edgeBytes) {
+      this._sawExternalAppend = true;
+      this._syncExternalAppends();
+    }
     const pos = appendLine(this.fileEdges, { ...edge, ts: Date.now() });
     if (pos) this._edgeBytes = pos.end;
     this._edgeLines++;
