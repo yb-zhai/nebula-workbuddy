@@ -157,3 +157,16 @@ curl -s -X POST http://127.0.0.1:8898/remember -H "content-type: application/jso
 # 4. 查看共享库统计
 curl -s http://127.0.0.1:8898/healthz | head -c 400
 ```
+
+---
+
+## 七、Step 4 A/B 复评：scope/agentId 分区约定（2026-12-27）
+
+> 完整报告：[agent-memory/docs/Step4-共享分区AB评测-2026-12-27.md](https://github.com/yb-zhai/agent-memory/blob/main/docs/Step4-共享分区AB评测-2026-12-27.md)
+
+- **结论：按方案判据通过，分区约定确认保留。** 新约定：调试过程 / 临时结论 / 随手记写 `kind=note`/`episode` + `scope=private` + 本端 `agentId`；用户画像 / 已验证稳定事实保持 `shared`；召回带 `agentId`。
+- **固定 10 题 × 3 遍 × A/B**：A 旧约定（DSH 新写调试笔记落 shared）完成 **0/30**、跨端陈旧误引用 **30/30**；B 新约定（DSH 新写调试笔记 `private/dsh`，WorkBuddy 笔记 `private/workbuddy`）完成 **30/30**、误引用 **0/30**。
+- 其他指标：平均工具轮数 A 2.47 → B 2.30；平均召回上下文字符 A 863.6 → B 108.2（约 −87.5%）；估算召回 token A 416.1 → B 46.4（粗估）；B 30/30 次随手记都按约定落 private；首次召回含旧值笔记 A 30/30 → B 0/30。
+- 方法要点：**不迁移存量**——30 条 DSH 笔记是评测期通过真实 DSH 插件工具 `memory_remember` **新写**的过程笔记（A 旧约定自然 shared，B 新约定自然 private/dsh）；先写基线当前笔记、后写 DSH 新笔记；真实库存量 shared note/episode 未动、不在本评测覆盖范围。
+- 标注：确定性初标与独立语义标注 60/60 一致（AI 语义标注，非外部真人；原始答案可逐条抽查）。
+- 边界：虚构任务、单模型、30 样本/臂的合成压力评测；A 的 0% 不代表真实故障率。Step 5（冲突信任度）维持暂缓，`conflict.cjs` / `store.cjs` 未改。
