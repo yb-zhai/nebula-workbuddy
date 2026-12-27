@@ -170,3 +170,4 @@ curl -s http://127.0.0.1:8898/healthz | head -c 400
 - 方法要点：**不迁移存量**——30 条 DSH 笔记是评测期通过真实 DSH 插件工具 `memory_remember` **新写**的过程笔记（A 旧约定自然 shared，B 新约定自然 private/dsh）；先写基线当前笔记、后写 DSH 新笔记；真实库存量 shared note/episode 未动、不在本评测覆盖范围。
 - 标注：确定性初标与独立语义标注 60/60 一致（AI 语义标注，非外部真人；原始答案可逐条抽查）。
 - 边界：虚构任务、单模型、30 样本/臂的合成压力评测；A 的 0% 不代表真实故障率。Step 5（冲突信任度）维持暂缓，`conflict.cjs` / `store.cjs` 未改。
+- 记忆库已记录（shared fact，`memory_recall` 不带 agentId 可命中）：`mmy4qflaq5defc524`（复评结论）、`mmy5cq3gx91f56de1`（项目文档索引，指向 agent-memory 的 Step4 文档）；执行报告变更记录见 plan 工作区 `nebula-memory-shared-report.md` §11。
