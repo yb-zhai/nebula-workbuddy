@@ -171,3 +171,4 @@ curl -s http://127.0.0.1:8898/healthz | head -c 400
 - 标注：确定性初标与独立语义标注 60/60 一致（AI 语义标注，非外部真人；原始答案可逐条抽查）。
 - 边界：虚构任务、单模型、30 样本/臂的合成压力评测；A 的 0% 不代表真实故障率。Step 5（冲突信任度）维持暂缓，`conflict.cjs` / `store.cjs` 未改。
 - 记忆库已记录（shared fact，`memory_recall` 不带 agentId 可命中）：`mmy4qflaq5defc524`（复评结论）、`mmy5cq3gx91f56de1`（项目文档索引，指向 agent-memory 的 Step4 文档）；执行报告变更记录见 plan 工作区 `nebula-memory-shared-report.md` §11。记录提交：`agent-memory` `d980886`、`nebula-workbuddy` `4486c11`。
+- **Step 5 评审（2026-12-27）**：维持暂缓正确，触发条件不满足——A 组失败是跨端共享污染，B 已用 `scope`/`agentId` 在召回层阻断。Watch items：① 存量盲区（21,539 条 shared note/episode 与未来新 fact 同 scope 冲突仍走 `conflict.cjs` 的「新胜旧」；建议以 `explain_recall` 显示「冲突取代 + 被取代方来源质量高」作为 Step 5 实际激活信号）；② 答题臂单边（DSH 只写不答，下轮观测可补）。未改代码/引擎/数据。
